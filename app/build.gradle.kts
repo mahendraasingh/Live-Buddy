@@ -62,3 +62,65 @@ android {
             }
             // Code shrinking is off: shrinking only part of the app (Kotlin + AndroidX) made OkHttp
             // crash at start-up (IllegalAccessError on a renamed kotlin.text class) in 0.1.0
+            optimization {
+                enable = false
+            }
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+    // Lint fails the build on any error or warning, so problems get fixed when they appear.
+    // A few checks are switched off on purpose: see lint.xml for which and why.
+    lint {
+        lintConfig = file("lint.xml")
+        abortOnError = true
+        warningsAsErrors = true
+    }
+    packaging {
+        jniLibs {
+            // MediaPipe's library comes already stripped, so don't try (and don't warn about it)
+            keepDebugSymbols += "**/libmediapipe_tasks_vision_jni.so"
+        }
+    }
+}
+
+dependencies {
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.lifecycle.runtime.ktx)
+
+    // Camera
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    // On-device face detection
+    implementation("com.google.mlkit:face-detection:16.1.7")
+    // Internet connection to Gemini Live (WebSocket)
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Wake word: Vosk, a free offline speech recognizer (plus JNA, which it needs to run)
+    implementation("com.alphacephei:vosk-android:0.3.75@aar")
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
+    // Fast wake word: Orbit's own small model for its name (ONNX Runtime runs it on the phone)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
+    // On-phone hand gestures and recognizing who's who (Google MediaPipe; models download on first use)
+    implementation("com.google.mediapipe:tasks-vision:0.10.26")  // 0.10.26+ supports 16 KB page sizes (needed for Google Play)
+
+    testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")  // Android's own org.json is only a stub in unit tests
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation(libs.androidx.espresso.core)
+    androidTestImplementation(libs.androidx.junit)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
+    debugImplementation(libs.androidx.compose.ui.tooling)
+}
