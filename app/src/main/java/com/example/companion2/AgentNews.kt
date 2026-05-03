@@ -62,3 +62,71 @@ object AgentNews {
         if (news.size == 1) return (if (away) "While you were away: " else "") + one(news[0], true)
         // Several: what matters most first, without the details (except one that needs you)
         val order = listOf("needs_input", "failed", "done", "info")
+        val sorted = news.sortedBy { order.indexOf(it.kind).let { i -> if (i < 0) 9 else i } }
+        val first = one(sorted[0], sorted[0].kind == "needs_input")
+        val rest = sorted.drop(1).take(2).joinToString(" ") { one(it, false) }
+        val more = sorted.size - 3
+        return (if (away) "While you were away: " else "") + "$first $rest" +
+            if (more > 0) " And $more more." else ""
+    }
+}
+
+// The connection to Orbit Desk for agent news. Runs while Orbit Desk is paired and agent news
+// is on; waits and tries again (up to every 30 seconds) when the computer can't be reached.
+class AgentBridge(
+    private val settings: Settings,
+    private val desk: DeskLink,
+    private val status: () -> Map<String, String>,  // is someone at the desk, is it asleep…
+    private val onNews: (List<AgentEvent>) -> Unit
+) {
+    @Volatile private var running = false
+
+    // Paired (a secret), or paired the old way (a code), which then shows "tap Pair again"
+    private fun wanted() = settings.deskOn && settings.agentsOn && settings.deskAddress.isNotBlank() &&
+        (settings.deskSecret.isNotBlank() || settings.deskCode.isNotBlank())
+
+    fun start() {
+        if (running) return
+        running = true
+        thread(name = "agent-news", isDaemon = true) {
+            var wait = 2000L
+            var connected = false
+            while (running) {
+                if (!wanted()) {
+                    desk.agentState = "Off"
+                    connected = false
+                    Thread.sleep(3000)
+                    continue
+                }
+                if (!connected) desk.agentState = "Connecting…"
+                val since = settings.agentSince.toLongOrNull() ?: 0L
+                desk.events(since, settings.agentBoot, status(), quick = !connected).fold(
+                    onSuccess = { batch ->
+                        if (batch.boot != settings.agentBoot) settings.agentBoot = batch.boot
+                        if (batch.next.toString() != settings.agentSince) settings.agentSince = batch.next.toString()
+                        desk.agentState = "✓ Connected: agents on ${settings.deskName.ifBlank { "the computer" }} can reach it"
+                        connected = true
+                        wait = 2000L
+                        if (batch.events.isNotEmpty()) {
+                            try {
+                                onNews(batch.events)
+                            } catch (e: Exception) {
+                                Log.e("Orbit", "Agent news failed", e)
+                            }
+                        }
+                    },
+                    onFailure = { e ->
+                        desk.agentState = "Not connected: ${e.message}"
+                        connected = false
+                        Thread.sleep(wait)
+                        wait = (wait * 2).coerceAtMost(30_000L)
+                    }
+                )
+            }
+        }
+    }
+
+    fun stop() {
+        running = false
+    }
+}
