@@ -106,3 +106,128 @@ class Speaker(private val audio: AudioManager) {
 
     // Switching into (and out of) call mode can take a noticeable moment on some phones, so it's
     // done on the sound thread: never on the main thread, where it would make the eyes stutter.
+    // The same thread plays the voice, so the switch always finishes before any of it plays.
+    fun beginConversation(call: Boolean) {
+        callMode = call
+        if (!call) return
+        audioThread.execute {
+            try {
+                audio.mode = AudioManager.MODE_IN_COMMUNICATION
+                // Use the loudspeaker, not the earpiece you'd hold to your ear
+                if (Build.VERSION.SDK_INT >= 31) {
+                    audio.availableCommunicationDevices
+                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                        ?.let { audio.setCommunicationDevice(it) }
+                } else {
+                    audio.isSpeakerphoneOn = true
+                }
+            } catch (e: Exception) {
+                Log.w("Orbit", "Couldn't switch to call mode", e)
+            }
+        }
+    }
+
+    fun endConversation() {
+        if (!callMode) return
+        callMode = false
+        audioThread.execute {
+            try {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    audio.clearCommunicationDevice()
+                } else {
+                    audio.isSpeakerphoneOn = false
+                }
+                audio.mode = AudioManager.MODE_NORMAL
+            } catch (e: Exception) {
+                Log.w("Orbit", "Couldn't leave call mode", e)
+            }
+        }
+    }
+
+    fun play(sound: ByteArray) {
+        val myGeneration = generation
+        audioThread.execute {
+            if (myGeneration != generation) return@execute  // stopped since this arrived
+            val t = track ?: newTrack()
+
+            // Note how loud each 50 ms of this sound is, so the eyes can move with the voice
+            val samples = ByteBuffer.wrap(sound).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            val piece = sampleRate / 20
+            var start = 0
+            while (start < samples.limit()) {
+                val end = minOf(start + piece, samples.limit())
+                var sum = 0.0
+                for (i in start until end) sum += samples.get(i).toDouble() * samples.get(i)
+                val loud = (sqrt(sum / (end - start)) / 4000.0).toFloat().coerceIn(0f, 1f)
+                synchronized(levels) { levels.add(framesWritten + end to loud) }
+                start = end
+            }
+
+            framesWritten += sound.size / 2
+            t.write(sound, 0, sound.size)
+        }
+    }
+
+    private fun newTrack(): AudioTrack {
+        val usage =
+            if (callMode) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA
+        val t = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(usage)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(sampleRate * 2)  // 1 second of sound
+            .build()
+        t.play()
+        track = t
+        framesWritten = 0
+        synchronized(levels) { levels.clear() }
+        return t
+    }
+
+    // How loud the voice is at this moment (0..1)
+    fun level(): Float {
+        val t = track ?: return 0f
+        val head = try {
+            t.playbackHeadPosition.toLong()
+        } catch (e: IllegalStateException) {
+            return 0f
+        }
+        synchronized(levels) {
+            while (levels.isNotEmpty() && levels.first().first < head) levels.removeFirst()
+            return levels.peekFirst()?.second ?: 0f
+        }
+    }
+
+    // True while it's talking, and for a moment after, so it doesn't hear its own voice
+    fun busy(): Boolean {
+        val t = track ?: return false
+        try {
+            if (t.playbackHeadPosition < framesWritten) lastBusy = System.currentTimeMillis()
+        } catch (e: IllegalStateException) {
+            return false  // it was just switched off
+        }
+        return System.currentTimeMillis() - lastBusy < 400
+    }
+
+    // Stops talking right away and throws away anything still queued
+    fun stop() {
+        generation++
+        audioThread.execute {
+            val t = track
+            track = null
+            t?.run { pause(); flush(); release() }
+            synchronized(levels) { levels.clear() }
+        }
+    }
+}
