@@ -204,3 +204,217 @@ val MOVES: Map<String, Move> = mapOf(
 
     // ----- Reactions to you (petting, hand gestures, focus) -----
     // Stroked across the eyes: they close happily (with a purr)
+    "petted" to move { p, pose ->
+        pose.squint = 0.35f + 0.2f * (1f - swell(p))
+        pose.smile = 0.8f * hold(p)
+        pose.tilt = 6f * swell(p)
+        pose.neckTilt -= 4f * swell(p)
+    },
+    // You waved: a happy little wiggle back
+    "wave_back" to move { p, pose ->
+        pose.smile = 0.7f * hold(p)
+        pose.shakeX = 0.25f * sin(p * 3f * TAU) * swell(p)
+        pose.neckPan += 8f * sin(p * 3f * TAU) * swell(p)
+    },
+    // "Shh" (a finger up): eyes narrow, a small quiet nod
+    "shh" to move { p, pose ->
+        pose.squint = 0.6f
+        pose.glow *= 0.8f
+        pose.shakeY = 0.12f * sin(p * TAU) * swell(p)
+    },
+    // A love sign: soft and happy
+    "love" to move { p, pose ->
+        pose.smile = 0.9f * hold(p)
+        pose.grow = 1f + 0.08f * swell(p)
+        pose.glow *= 1.1f
+    },
+    // Finishing a focus session: a proud little bounce
+    "celebrate" to move { p, pose ->
+        pose.smile = 1f
+        pose.grow = 1f + 0.12f * abs(sin(p * 3f * PI.toFloat()))
+        pose.neckTilt -= 6f * abs(sin(p * 3f * PI.toFloat()))
+    },
+
+    // ----- Idle moves (picked at random while it's idle; see IDLE_MOVES) -----
+    // A slow, contented blink: how cats say "I like you"
+    // ----- Rare and silly -----
+    // The hologram glitches: the eyes flicker, jump and split into colours for a moment
+    "glitch" to move { p, pose ->
+        pose.glitch = if (p < 0.8f) 1f else ((1f - p) / 0.2f).coerceAtLeast(0f)
+        if (p > 0.85f) pose.smile = 0.3f * swell((p - 0.85f) / 0.15f)  // "…that was weird"
+    },
+    // A blinking game with itself: left, right, left, right, faster and faster, then both
+    // shut, and a dizzy little wobble
+    "blink_game" to move { p, pose ->
+        if (p < 0.7f) {
+            val q = p / 0.7f
+            val count = 11f * q * q  // speeding up
+            val blink = sin(PI.toFloat() * (count - count.toInt()))
+            if (count.toInt() % 2 == 0) pose.winkLeft = blink else pose.wink = blink
+        } else if (p < 0.82f) {
+            pose.wink = 1f
+            pose.winkLeft = 1f
+        } else {
+            val w = (1f - p) / 0.18f
+            pose.tilt = 9f * sin(p * 40f) * w
+            pose.shakeX = 0.15f * sin(p * 30f) * w
+            pose.smile = 0.5f * w
+        }
+    },
+    // Eyes spin round twice, then wobble, dizzy
+    "dizzy" to move { p, pose ->
+        if (p < 0.55f) {
+            val angle = p / 0.55f * 2f * TAU
+            pose.look = cos(angle) * 0.6f to sin(angle) * 0.4f
+            pose.neckPan += 6f * cos(angle)
+        } else {
+            val w = (1f - p) / 0.45f
+            pose.tilt = 12f * sin(p * 25f) * w
+            pose.squint = 0.8f
+            pose.look = 0f to 0f
+        }
+    },
+    // Boing: a springy squash and stretch
+    "boing" to move { p, pose ->
+        val b = sin(p * PI.toFloat() * 6f) * exp(-3f * p)
+        pose.grow = 1f + 0.22f * b
+        pose.squint = 1f - 0.3f * b
+        pose.neckTilt -= 5f * b
+    },
+
+    "slow_blink" to move { p, pose ->
+        pose.squint *= 1f - 0.9f * swell(p)
+        pose.smile = 0.3f * swell(p)
+    },
+    // Just happy you're here
+    "content" to move { p, pose ->
+        pose.smile = 0.6f * hold(p)
+        pose.squint = 0.85f
+        pose.glow *= 1.05f
+    },
+    // A little puzzled look at you
+    "wonder" to move { p, pose ->
+        pose.tilt = -10f * swell(p)
+        pose.sideBoost = -0.1f * swell(p)
+        pose.neckPan -= 5f * swell(p)
+    },
+    // Thinking something over: eyes down and to the side, narrowed
+    "ponder" to move { p, pose ->
+        pose.look = -0.4f to 0.5f
+        pose.squint = 0.7f
+        pose.tilt = -6f * swell(p)
+        pose.neckTilt += 5f * swell(p)
+    },
+    // Ah… ah… CHOO!
+    "sneeze" to move { p, pose ->
+        when {
+            p < 0.45f -> {                           // the build-up
+                pose.squint = 0.6f - 0.3f * (p / 0.45f)
+                pose.grow = 1f + 0.08f * (p / 0.45f)
+                pose.look = 0f to -0.25f * (p / 0.45f)
+                pose.neckTilt -= 6f * (p / 0.45f)
+            }
+            p < 0.58f -> {                           // CHOO
+                pose.squint = 0.05f
+                pose.grow = 0.9f
+                pose.look = 0f to 0.35f
+                pose.neckTilt += 12f
+            }
+            else -> { pose.squint *= 0.6f + 0.4f * ((p - 0.58f) / 0.42f) }  // recovering
+        }
+    },
+    // Hic! Hic! Hic!
+    "hiccup" to move { p, pose ->
+        val hic = bump(p, 0.1f, 0.06f) + bump(p, 0.45f, 0.06f) + bump(p, 0.8f, 0.06f)
+        pose.shakeY = -0.25f * hic
+        pose.grow += 0.08f * hic
+        pose.neckTilt -= 5f * hic
+    },
+    // A big stretch: tall, then wide, then settle
+    "stretch" to move { p, pose ->
+        when {
+            p < 0.4f -> {
+                pose.squint = 1f + 0.3f * swell(p / 0.4f)
+                pose.grow = 1f + 0.05f * swell(p / 0.4f)
+                pose.neckTilt -= 10f * swell(p / 0.4f)
+            }
+            p < 0.8f -> {
+                pose.squint = 1f - 0.4f * swell((p - 0.4f) / 0.4f)
+                pose.grow = 1f + 0.12f * swell((p - 0.4f) / 0.4f)
+            }
+            else -> {}  // settling back
+        }
+    },
+    // A firefly drifts past; the eyes (and head) follow it until it's gone
+    "firefly" to move { p, pose ->
+        val x = sin(p * TAU * 1.3f) * 0.8f
+        val y = -0.45f + 0.3f * sin(p * TAU * 2.1f)
+        val brightness = minOf(p / 0.1f, (1f - p) / 0.15f, 1f).coerceAtLeast(0f)
+        pose.spark = Triple(x, y, brightness)
+        pose.look = x * 0.9f to y * 0.9f
+        pose.grow = 1.08f
+        pose.neckPan += x * 15f
+        pose.neckTilt += y * 8f
+        if (p > 0.85f) pose.smile = 0.5f * swell((p - 0.85f) / 0.15f)
+    },
+    // Bored, nobody around: a slow roll of the eyes
+    "roll_eyes" to move { p, pose ->
+        val angle = p * TAU - PI.toFloat() / 2f
+        pose.look = cos(angle) * 0.7f to sin(angle) * 0.5f
+        pose.squint = 0.9f
+    },
+    // Nobody around: small, careful peeking from side to side
+    "peek" to move { p, pose ->
+        pose.grow = 0.75f
+        pose.glow *= 0.9f
+        pose.look = sin(p * TAU) * 0.9f to 0.1f
+        pose.neckPan += sin(p * TAU) * 20f
+    },
+    // Brr (only when it knows it's cold out)
+    "shiver" to move { p, pose ->
+        pose.shakeX = 0.06f * sin(p * 60f) * swell(p)
+        pose.squint = 0.8f
+    }
+)
+
+private fun lookAtScreen(p: Float, pose: Pose, side: Float) {
+    pose.grow = 1.1f
+    pose.glow = 1f
+    pose.look = side * 0.95f to 0.15f
+    pose.neckPan += side * 35f * swell(p)
+}
+
+// Idle moves happen by themselves every half a minute or so while Orbit is idle (with
+// "Little habits" on). `withPerson`: true = only when it can see you, false = only when
+// nobody's there, null = either. `weight`: how often it's picked compared with the others.
+// `sounds`: (when, 0..1 through the move) to (which sound).
+class IdleMove(
+    val name: String,
+    val ms: Int,
+    val weight: Int,
+    val withPerson: Boolean?,
+    val sounds: List<Pair<Float, Sound>> = emptyList(),
+    val onlyWhenCold: Boolean = false
+)
+
+val IDLE_MOVES = listOf(
+    IdleMove("slow_blink", 2000, 4, withPerson = true),
+    IdleMove("content", 3000, 3, withPerson = true),
+    IdleMove("wonder", 2500, 2, withPerson = true),
+    IdleMove("ponder", 3500, 2, withPerson = null),
+    IdleMove("sneeze", 1800, 1, withPerson = null, sounds = listOf(0.1f to Sound.SNEEZE)),
+    IdleMove(
+        "hiccup", 2400, 1, withPerson = null,
+        sounds = listOf(0.08f to Sound.HICCUP, 0.43f to Sound.HICCUP, 0.78f to Sound.HICCUP)
+    ),
+    IdleMove("stretch", 2600, 2, withPerson = null, sounds = listOf(0.15f to Sound.STRETCH)),
+    IdleMove("firefly", 6000, 2, withPerson = null),  // silent: the little light is enough
+    IdleMove("roll_eyes", 2600, 2, withPerson = false),
+    IdleMove("peek", 3000, 3, withPerson = false),
+    IdleMove("shiver", 1200, 2, withPerson = null, onlyWhenCold = true),
+    // Rare and silly (short, silent)
+    IdleMove("glitch", 1300, 1, withPerson = null),
+    IdleMove("blink_game", 3000, 1, withPerson = null),
+    IdleMove("dizzy", 2600, 1, withPerson = null),
+    IdleMove("boing", 1400, 1, withPerson = null)
+)
