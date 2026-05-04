@@ -397,3 +397,502 @@ class Neck(
                 scanDir * edge * (1f - 2f * f)
             }
             return Triple(pan, -3f, 3f)
+        }
+        if (talking) {
+            doing = "talking, can't see you: holding"
+            return Triple(aimPan, aimTilt, 1f)
+        }
+        if (now >= nextWander) {
+            wanderPan = (Random.nextFloat() - 0.5f) * range
+            wanderTilt = (Random.nextFloat() - 0.5f) * settings.tiltUp * 0.6f
+            nextWander = now + Random.nextLong(6000, 15000)
+        }
+        doing = "nobody seen: doing its own thing"
+        return Triple(wanderPan, wanderTilt, 1.2f)
+    }
+
+    // "Look to your left", "look up a bit", "look at me": left and right as the person sees it.
+    // Holds there for 30 seconds (or until it dozes), then goes back to watching them.
+    fun turn(direction: String, amount: String) {
+        if (direction == "me" || direction == "center") {
+            voiceAim = null
+            if (!tracker.seesFace()) {
+                // Can't see them: go and look
+                val now = System.currentTimeMillis()
+                searchStart = now
+                searchUntil = now + 10_000
+                searchFrom = aimPan
+                searchDir = if (lastFaceX < 0f) -1f else 1f
+            }
+            return
+        }
+        val (fromPan, fromTilt) = voiceAim ?: (aimPan to aimTilt)
+        val far = amount == "far"
+        val side = if (amount == "little") 10f else 25f
+        val upDown = if (amount == "little") 6f else 14f
+        val range = settings.panRange
+        val aim = when (direction) {
+            "left" -> (if (far) -range else fromPan - side) to fromTilt
+            "right" -> (if (far) range else fromPan + side) to fromTilt
+            "up" -> fromPan to (if (far) -settings.tiltUp else fromTilt - upDown)
+            "down" -> fromPan to (if (far) settings.tiltDown else fromTilt + upDown)
+            else -> return
+        }
+        voiceAim = aim.first.coerceIn(-range, range) to aim.second.coerceIn(-settings.tiltUp, settings.tiltDown)
+        voiceAimUntil = System.currentTimeMillis() + 30_000
+    }
+
+    // Converts the pose to servo angles and sends it, when it has changed (or once a second,
+    // so the ESP32 knows the phone is still there)
+    private fun send(now: Long) {
+        // Hanging upside down (GLaDOS mode) turns both servos over: a turn to the right looks like a
+        // turn to the left from below, and tilting up tilts down. Swapping both keeps every look
+        // the same way round for you.
+        val servoPan = servoAngle(settings.panCenter, pan, settings.flipPan, settings.glados)
+        val servoTilt = servoAngle(settings.tiltCenter, tilt, settings.flipTilt, settings.glados)
+        val line = String.format(Locale.US, "M %.1f %.1f\n", servoPan, servoTilt)
+        if (line == lastSent && now - lastSentAt < 1000) return
+        lastSent = line
+        lastSentAt = now
+        link.send(line)
+    }
+
+    companion object {
+        // A look (degrees from straight ahead) as a servo angle
+        fun servoAngle(center: Float, look: Float, flip: Boolean, hanging: Boolean) =
+            center + if (flip != hanging) -look else look
+    }
+
+    // How far v is past a dead zone around zero (0 inside it)
+    private fun beyond(v: Float, dead: Float) = if (abs(v) < dead) 0f else v - sign(v) * dead
+}
+
+// Talks to the neck's ESP32 over Bluetooth Low Energy. The first time, it scans for a device
+// offering the neck's service and remembers its address; after that it reconnects directly,
+// and keeps retrying every few seconds if the neck is off. Commands are short text lines
+// ("M 135.0 90.0" = move the servos to these angles), written without waiting for a reply.
+@SuppressLint("MissingPermission")  // every call is behind hasPermission()
+class NeckLink(private val context: Context, private val settings: Settings) {
+    @Volatile var status = "Off"
+    @Volatile var connected = false
+        private set
+    @Volatile private var wanted = false
+    @Volatile private var gatt: BluetoothGatt? = null
+    @Volatile private var command: BluetoothGattCharacteristic? = null
+    @Volatile private var versionChar: BluetoothGattCharacteristic? = null
+    @Volatile private var updateChar: BluetoothGattCharacteristic? = null
+    @Volatile private var mtu = 23
+    // The neck's firmware version (0 = unknown, 1 = the first one, which can't report it)
+    @Volatile var firmware = 0
+        private set
+    // Sending an update: progress 0..1, and how it's going in words
+    @Volatile var updating = false
+        private set
+    @Volatile var updateProgress = 0f
+        private set
+    @Volatile var updateStatus = ""
+        private set
+    // Waiting for one Bluetooth write or read to finish (used while updating)
+    @Volatile private var waitDone: java.util.concurrent.CountDownLatch? = null
+    @Volatile private var waitResult = 0
+    @Volatile private var readValue: ByteArray? = null
+    @Volatile private var scanning = false
+    // Only one Bluetooth write can be in flight; newer moves replace any that are waiting
+    private val lock = Any()
+    private var writing = false
+    private var writingSince = 0L
+    private var pending: String? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val adapter get() = context.getSystemService(BluetoothManager::class.java)?.adapter
+
+    companion object {
+        // What Android asks you to allow before using Bluetooth
+        fun permissions(): List<String> = if (Build.VERSION.SDK_INT >= 31) {
+            listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            listOf(Manifest.permission.ACCESS_FINE_LOCATION)  // older Android needs this to scan
+        }
+    }
+
+    fun hasPermission() = permissions().all {
+        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun start() {
+        wanted = true
+        handler.post { connectOrScan() }
+    }
+
+    fun stop() {
+        wanted = false
+        handler.removeCallbacksAndMessages(null)
+        stopScan()
+        disconnect()
+        status = "Off"
+    }
+
+    // Forget the remembered neck and look for one again (e.g. after swapping the ESP32)
+    fun forget() {
+        settings.neckAddress = ""
+        disconnect()
+        if (wanted) handler.post { connectOrScan() }
+    }
+
+    fun send(line: String) {
+        synchronized(lock) { pending = line }
+        flush()
+    }
+
+    private fun flush() {
+        val g = gatt
+        val c = command
+        if (!connected || updating || g == null || c == null) return
+        val line = synchronized(lock) {
+            // A write that never finished (rare) shouldn't block everything after it
+            if (writing && System.currentTimeMillis() - writingSince < 1000) {
+                null
+            } else {
+                pending?.also {
+                    pending = null
+                    writing = true
+                    writingSince = System.currentTimeMillis()
+                }
+            }
+        } ?: return
+        val bytes = line.toByteArray()
+        val started = try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                g.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
+                    BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                @Suppress("DEPRECATION")
+                c.value = bytes
+                @Suppress("DEPRECATION")
+                g.writeCharacteristic(c)
+            }
+        } catch (e: SecurityException) {
+            false
+        }
+        if (!started) synchronized(lock) { writing = false }
+    }
+
+    private fun connectOrScan() {
+        if (!wanted || gatt != null || scanning) return
+        if (!hasPermission()) {
+            status = "Needs Bluetooth permission (turn the neck off and on to ask again)"
+            return
+        }
+        val a = adapter
+        if (a == null) {
+            status = "This phone has no Bluetooth"
+            return
+        }
+        if (!a.isEnabled) {
+            status = "Bluetooth is off · turn it on in the phone's settings"
+            retryLater()
+            return
+        }
+        val saved = settings.neckAddress
+        if (saved.isNotBlank()) connect(a.getRemoteDevice(saved)) else scan()
+    }
+
+    private fun scan() {
+        val scanner = adapter?.bluetoothLeScanner ?: return retryLater()
+        status = "Looking for the neck…"
+        scanning = true
+        try {
+            scanner.startScan(
+                listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(NECK_SERVICE)).build()),
+                ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
+                scanCallback
+            )
+        } catch (e: SecurityException) {
+            scanning = false
+            status = "Needs Bluetooth permission"
+            return
+        }
+        handler.postDelayed({
+            if (scanning) {
+                stopScan()
+                status = "Neck not found · is the ESP32 powered? Trying again…"
+                retryLater()
+            }
+        }, 15_000)
+    }
+
+    private fun stopScan() {
+        if (!scanning) return
+        scanning = false
+        try {
+            adapter?.bluetoothLeScanner?.stopScan(scanCallback)
+        } catch (e: Exception) {
+            Log.w("Orbit", "Couldn't stop the Bluetooth scan", e)
+        }
+    }
+
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            if (!scanning) return
+            stopScan()
+            settings.neckAddress = result.device.address
+            handler.post { connect(result.device) }
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            scanning = false
+            status = "Bluetooth scan failed (error $errorCode) · trying again…"
+            retryLater()
+        }
+    }
+
+    private fun connect(device: BluetoothDevice) {
+        if (!wanted || gatt != null) return
+        status = "Connecting to the neck…"
+        gatt = try {
+            device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        } catch (e: SecurityException) {
+            status = "Needs Bluetooth permission"
+            null
+        }
+    }
+
+    private fun disconnect() {
+        val g = gatt
+        gatt = null
+        command = null
+        versionChar = null
+        updateChar = null
+        waitDone?.countDown()
+        connected = false
+        synchronized(lock) { writing = false }
+        try {
+            g?.disconnect()
+            g?.close()
+        } catch (e: SecurityException) {
+            // permission was taken away; nothing more to do
+        }
+    }
+
+    private fun retryLater() {
+        if (wanted) handler.postDelayed({ connectOrScan() }, 5_000)
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, result: Int, newState: Int) {
+            if (g != gatt) return
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                status = "Connected · checking it's the neck…"
+                // Ask for big packets first (quick updates), then look at what it offers
+                if (!g.requestMtu(517)) g.discoverServices()
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                disconnect()
+                status = "Neck disconnected · trying again…"
+                retryLater()
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, newMtu: Int, result: Int) {
+            if (g != gatt) return
+            if (result == BluetoothGatt.GATT_SUCCESS) mtu = newMtu
+            g.discoverServices()
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, result: Int) {
+            if (g != gatt) return
+            val service = g.getService(NECK_SERVICE)
+            val c = service?.getCharacteristic(NECK_COMMAND)
+            if (c == null) {
+                status = "That device isn't an Orbit neck · tap Find the neck again"
+                return
+            }
+            command = c
+            versionChar = service.getCharacteristic(NECK_VERSION)
+            updateChar = service.getCharacteristic(NECK_UPDATE)
+            g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)  // smoother moves
+            // Which firmware is it running? (the first version can't say)
+            val v = versionChar
+            if (v == null || !g.readCharacteristic(v)) {
+                firmware = 1
+                ready()
+            }
+        }
+
+        // Android 13 and newer
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, result: Int) {
+            handleRead(c, value, result)
+        }
+
+        @Deprecated("Android 12 and older")
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, result: Int) {
+            @Suppress("DEPRECATION")
+            if (Build.VERSION.SDK_INT < 33) handleRead(c, c.value ?: ByteArray(0), result)
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, result: Int) {
+            if (c.uuid == NECK_UPDATE) {
+                waitResult = result
+                waitDone?.countDown()
+                return
+            }
+            synchronized(lock) { writing = false }
+            flush()
+        }
+    }
+
+    private fun handleRead(c: BluetoothGattCharacteristic, value: ByteArray, result: Int) {
+        when (c.uuid) {
+            NECK_VERSION -> {
+                firmware = String(value).trim().toIntOrNull() ?: 1
+                ready()
+            }
+            NECK_UPDATE -> {
+                readValue = value
+                waitResult = result
+                waitDone?.countDown()
+            }
+        }
+    }
+
+    // Connected and checked: moves can flow
+    private fun ready() {
+        connected = true
+        status = if (updateAvailable()) "Neck connected · an update is ready (Settings → Neck)" else "Neck connected"
+        flush()
+    }
+
+    // ---- Updating the neck's firmware over Bluetooth ----
+
+    // The version of the firmware inside the app (read from the tag the firmware carries), or 0
+    fun bundledVersion(): Int = bundled?.first ?: 0
+
+    fun updateAvailable() = connected && updateChar != null && bundledVersion() > firmware && !updating
+
+    // What it found when it looked for an update file inside the app (shown in Settings → Neck)
+    @Volatile var bundledNote = ""
+        private set
+
+    // The newest neck firmware inside the app: any .bin file in app/src/main/assets (whatever it's
+    // called), recognised by the version tag the firmware carries
+    private val bundled: Pair<Int, ByteArray>? by lazy {
+        val files = try {
+            context.assets.list("")?.filter { it.endsWith(".bin", ignoreCase = true) }.orEmpty()
+        } catch (e: Exception) {
+            emptyList()
+        }
+        val found = files.mapNotNull { name -> readFirmware(name)?.let { name to it } }
+        val best = found.maxByOrNull { it.second.first }
+        bundledNote = when {
+            files.isEmpty() -> "No update file inside this app (put the .bin in app/src/main/assets, then run the app again)."
+            best == null -> "Found ${files.joinToString()} in the app, but it isn't Orbit neck firmware version 2 or newer."
+            else -> "Update file inside the app: ${best.first} (version ${best.second.first})."
+        }
+        best?.second
+    }
+
+    private fun readFirmware(name: String): Pair<Int, ByteArray>? {
+        try {
+            val bytes = context.assets.open(name).use { it.readBytes() }
+            val tag = "ORBIT_NECK_VERSION=".toByteArray()
+            var version = 0
+            outer@ for (i in 0..bytes.size - tag.size - 1) {
+                for (j in tag.indices) if (bytes[i + j] != tag[j]) continue@outer
+                var k = i + tag.size
+                val digits = StringBuilder()
+                while (k < bytes.size && bytes[k] in '0'.code.toByte()..'9'.code.toByte()) digits.append(bytes[k++].toInt().toChar())
+                version = digits.toString().toIntOrNull() ?: 0
+                break
+            }
+            return if (version > 0) version to bytes else null
+        } catch (e: Exception) {
+            return null
+        }
+    }
+
+    // Sends the built-in firmware to the neck (about a minute), on a background thread. The neck
+    // checks it, restarts into it, and reconnects by itself.
+    fun update() {
+        val (version, bytes) = bundled ?: return
+        if (updating || !connected) return
+        updating = true
+        updateProgress = 0f
+        updateStatus = "Starting…"
+        status = "Updating the neck…"
+        thread(name = "neck-update") {
+            val ok = try {
+                send(byteArrayOf(1) + littleEndian(bytes.size))
+                val piece = (mtu - 4).coerceIn(20, 508)
+                var at = 0
+                while (at < bytes.size) {
+                    val end = minOf(at + piece, bytes.size)
+                    send(byteArrayOf(2) + bytes.copyOfRange(at, end))
+                    at = end
+                    updateProgress = at.toFloat() / bytes.size
+                    updateStatus = "Sending… ${(updateProgress * 100).toInt()} %"
+                }
+                send(byteArrayOf(3))
+                updateStatus = "Checking…"
+                val answer = readUpdateStatus()
+                if (answer.startsWith("done")) true else throw IllegalStateException(answer.ifBlank { "no answer" })
+            } catch (e: Exception) {
+                Log.w("Orbit", "Neck update failed", e)
+                updateStatus = "Update failed: ${e.message}. The neck keeps its old version; try again."
+                try {
+                    updateChar?.let { gatt?.let { g -> writeNow(g, it, byteArrayOf(4)) } }
+                } catch (_: Exception) {
+                }
+                false
+            }
+            updating = false
+            if (ok) {
+                updateStatus = "✓ Updated to version $version. The neck is restarting (its head may jump to the middle)."
+                firmware = version
+            }
+            status = if (ok) "Neck restarting…" else "Neck connected"
+        }
+    }
+
+    private fun littleEndian(n: Int) = byteArrayOf(n.toByte(), (n shr 8).toByte(), (n shr 16).toByte(), (n shr 24).toByte())
+
+    // One write to the update characteristic, waiting until the neck has taken it
+    private fun send(bytes: ByteArray) {
+        val g = gatt ?: throw IllegalStateException("the neck disconnected")
+        val c = updateChar ?: throw IllegalStateException("the neck disconnected")
+        val latch = java.util.concurrent.CountDownLatch(1)
+        waitDone = latch
+        var tries = 0
+        while (!writeNow(g, c, bytes)) {  // Bluetooth busy for a moment: try again
+            if (++tries > 50) throw IllegalStateException("Bluetooth is busy")
+            Thread.sleep(20)
+        }
+        if (!latch.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw IllegalStateException("the neck stopped answering")
+        if (gatt == null) throw IllegalStateException("the neck disconnected")
+        if (waitResult != BluetoothGatt.GATT_SUCCESS) throw IllegalStateException("Bluetooth error $waitResult")
+    }
+
+    private fun writeNow(g: BluetoothGatt, c: BluetoothGattCharacteristic, bytes: ByteArray): Boolean =
+        if (Build.VERSION.SDK_INT >= 33) {
+            g.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            @Suppress("DEPRECATION")
+            c.value = bytes
+            @Suppress("DEPRECATION")
+            g.writeCharacteristic(c)
+        }
+
+    private fun readUpdateStatus(): String {
+        val g = gatt ?: return ""
+        val c = updateChar ?: return ""
+        val latch = java.util.concurrent.CountDownLatch(1)
+        waitDone = latch
+        readValue = null
+        if (!g.readCharacteristic(c)) return ""
+        latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        return readValue?.let { String(it).trim() } ?: ""
+    }
+}
+
+private fun lerp(from: Float, to: Float, amount: Float) = from + (to - from) * amount
