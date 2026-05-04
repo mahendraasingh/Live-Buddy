@@ -361,3 +361,318 @@ fun DrawScope.drawWeatherIcon(c: Offset, r: Float, kind: String, isDay: Boolean,
             strokePath(moon, moonColor)
             for (k in 0..1) {
                 val p = Offset(c.x + r * (0.3f + 0.15f * k), c.y - r * (0.4f - 0.5f * k))
+                val tw = 0.4f + 0.6f * abs(sin(time * 2f + k * 1.7f))
+                holo(starColor) { dx, dy, color, a, w ->
+                    val s = r * 0.06f * tw
+                    drawLine(color, Offset(p.x + dx - s, p.y + dy), Offset(p.x + dx + s, p.y + dy), w * 0.7f, StrokeCap.Round, alpha = a * tw, blendMode = BlendMode.Plus)
+                    drawLine(color, Offset(p.x + dx, p.y + dy - s), Offset(p.x + dx, p.y + dy + s), w * 0.7f, StrokeCap.Round, alpha = a * tw, blendMode = BlendMode.Plus)
+                }
+            }
+        }
+        "cloudy" -> {
+            // A little sun peeking out behind the cloud in the day
+            if (isDay) holo(sunColor) { dx, dy, color, a, w ->
+                drawArc(
+                    color, 160f, 200f, false, Offset(c.x - r * 0.05f + dx, c.y - r * 0.5f + dy), Size(r * 0.44f, r * 0.44f),
+                    alpha = a * 0.8f, style = Stroke(w, cap = StrokeCap.Round), blendMode = BlendMode.Plus
+                )
+            }
+            strokePath(cloud(c.x + sway, c.y - r * 0.05f, 1f), cloudColor)
+        }
+        "fog" -> holo(cloudColor) { dx, dy, color, a, w ->
+            // Three soft wavy lines sliding past
+            for (k in 0..2) {
+                val y = c.y + (k - 1) * r * 0.22f
+                val path = Path()
+                val left = c.x - r * 0.5f
+                for (i in 0..20) {
+                    val x = left + i * r / 20f
+                    val yy = y + sin(i * 0.6f + time * 1.5f + k) * r * 0.035f
+                    if (i == 0) path.moveTo(x + dx, yy + dy) else path.lineTo(x + dx, yy + dy)
+                }
+                drawPath(path, color, alpha = a * (0.6f + 0.2f * k), style = Stroke(w, cap = StrokeCap.Round), blendMode = BlendMode.Plus)
+            }
+        }
+        else -> {  // rain, snow, storm: a cloud with something falling from it
+            val cy = c.y - r * 0.2f
+            strokePath(cloud(c.x + sway, cy, 0.95f), cloudColor)
+            val top = cy + r * 0.32f
+            val fall = r * 0.42f
+            when (kind) {
+                "snow" -> holo(snowColor) { dx, dy, color, a, w ->
+                    for (k in 0 until 6) {
+                        val f = frac(time * 0.35f + k / 6f)
+                        val x = c.x + (k - 2.5f) * r * 0.15f + sin(time * 1.6f + k) * r * 0.04f
+                        val y = top + f * fall
+                        drawCircle(color, w * 0.9f, Offset(x + dx, y + dy), alpha = a * (1f - f), blendMode = BlendMode.Plus)
+                    }
+                }
+                else -> holo(rainColor) { dx, dy, color, a, w ->
+                    for (k in 0 until 5) {
+                        val f = frac(time * 0.9f + k / 5f)
+                        val x = c.x + (k - 2f) * r * 0.17f
+                        val y = top + f * fall
+                        drawLine(
+                            color, Offset(x + dx, y + dy), Offset(x + dx - r * 0.03f, y + dy + r * 0.1f),
+                            w * 0.8f, StrokeCap.Round, alpha = a * (1f - f * 0.7f), blendMode = BlendMode.Plus
+                        )
+                    }
+                }
+            }
+            if (kind == "storm") {
+                // A lightning bolt that flashes every couple of seconds
+                val flash = frac(time * 0.45f)
+                val bright = if (flash < 0.12f) 1f else 0.25f
+                val bolt = Path().apply {
+                    moveTo(c.x + r * 0.05f, top - r * 0.02f)
+                    lineTo(c.x - r * 0.08f, top + r * 0.2f)
+                    lineTo(c.x + r * 0.04f, top + r * 0.2f)
+                    lineTo(c.x - r * 0.1f, top + r * 0.44f)
+                }
+                holo(boltColor) { dx, dy, color, a, w ->
+                    translate(dx, dy) {
+                        drawPath(bolt, color, alpha = a * bright, style = Stroke(w, cap = StrokeCap.Round, join = StrokeJoin.Round), blendMode = BlendMode.Plus)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Today's weather in the eye: the ring takes on its color, with a little weather inside it.
+// `strength` fades it in and out (0..1).
+fun DrawScope.drawWeather(
+    eye: EyeShape, ringWidth: Float, kind: String, isDay: Boolean, strength: Float, time: Float, side: Int
+) {
+    val tint = weatherTint(kind, isDay) ?: return
+    // Color the white ring, and give it a glow of that color
+    ring(eye, tint, ringWidth * 1.05f, 0.9f * strength, blend = BlendMode.Multiply)
+    ring(eye, tint, ringWidth * 2.4f, 0.16f * strength)
+    // A thunderstorm flashes now and then (with a bolt inside, below)
+    val flash = kind == "storm" && frac(time * 0.23f + side * 0.1f) < 0.03f
+    if (flash) ring(eye, Color.White, ringWidth * 3f, 0.35f * strength)
+    // Sunshine: soft rays turning slowly around the outside of the ring
+    if (kind == "clear" && isDay) {
+        val rays = 10
+        for (k in 0 until rays) {
+            val angle = (k * 2f * PI.toFloat() / rays) + time * 0.25f * side
+            val pulse = 0.6f + 0.4f * sin(time * 2f + k)
+            val reach = ringWidth * (1.2f + 0.5f * pulse)
+            val ax = eye.width / 2f + ringWidth * 0.9f
+            val ay = eye.height / 2f + ringWidth * 0.9f
+            val from = Offset(eye.x + cos(angle) * ax, eye.y + sin(angle) * ay)
+            val to = Offset(eye.x + cos(angle) * (ax + reach), eye.y + sin(angle) * (ay + reach))
+            drawLine(
+                tint, from, to, strokeWidth = ringWidth * 0.18f, alpha = 0.55f * pulse * strength,
+                cap = StrokeCap.Round, blendMode = BlendMode.Plus
+            )
+        }
+    }
+
+    // Inside the ring: rain, snow, starlight, sunshine or drifting cloud
+    val inset = ringWidth * 0.6f
+    val inner = Rect(
+        eye.x - eye.width / 2f + inset, eye.y - eye.height / 2f + inset,
+        eye.x + eye.width / 2f - inset, eye.y + eye.height / 2f - inset
+    )
+    if (inner.width <= 0f || inner.height <= 0f) return
+    clipPath(Path().apply { addOval(inner) }) {
+        // The bolt, during a flash
+        if (flash) {
+            val bolt = Path().apply {
+                moveTo(inner.center.x + inner.width * 0.08f, inner.top)
+                lineTo(inner.center.x - inner.width * 0.1f, inner.center.y + inner.height * 0.02f)
+                lineTo(inner.center.x + inner.width * 0.04f, inner.center.y)
+                lineTo(inner.center.x - inner.width * 0.12f, inner.bottom)
+            }
+            drawPath(bolt, Color.White, alpha = 0.9f * strength, style = Stroke(ringWidth * 0.16f, cap = StrokeCap.Round), blendMode = BlendMode.Plus)
+        }
+        when (kind) {
+            "rain", "storm" -> for (k in 0 until if (kind == "storm") 11 else 8) {
+                val seed = k * 0.618f + side * 0.31f
+                val x = inner.left + frac(seed * 7.13f) * inner.width
+                val y = inner.top + frac(time * 0.9f + seed) * (inner.height + ringWidth) - ringWidth
+                drawLine(
+                    tint, Offset(x, y), Offset(x - ringWidth * 0.12f, y + ringWidth * 0.7f),
+                    strokeWidth = ringWidth * 0.12f, alpha = 0.8f * strength,
+                    cap = StrokeCap.Round, blendMode = BlendMode.Plus
+                )
+            }
+            "snow" -> for (k in 0 until 10) {
+                val seed = k * 0.618f + side * 0.27f
+                val sway = sin(time * 1.3f + k) * ringWidth * 0.4f
+                val x = inner.left + frac(seed * 5.31f) * inner.width + sway
+                val y = inner.top + frac(time * 0.22f + seed) * inner.height
+                drawCircle(tint, ringWidth * 0.13f, Offset(x, y), alpha = 0.9f * strength, blendMode = BlendMode.Plus)
+            }
+            "clear" -> if (isDay) {
+                // A warm glow breathing at the center
+                val r = inner.width * (0.35f + 0.05f * sin(time * 1.5f))
+                drawCircle(
+                    Brush.radialGradient(
+                        listOf(tint.copy(alpha = 0.45f * strength), Color.Transparent),
+                        center = inner.center, radius = r
+                    ),
+                    r, inner.center, blendMode = BlendMode.Plus
+                )
+            } else {
+                // A few twinkling stars
+                for (k in 0 until 6) {
+                    val seed = k * 0.618f + side * 0.2f
+                    val p = Offset(inner.left + frac(seed * 3.7f) * inner.width, inner.top + frac(seed * 9.1f) * inner.height)
+                    val twinkle = 0.5f + 0.5f * sin(time * 2.5f + k * 1.7f)
+                    drawCircle(tint, ringWidth * 0.09f, p, alpha = twinkle * strength, blendMode = BlendMode.Plus)
+                }
+            }
+            else -> for (k in 0 until 2) {  // cloudy and fog: soft shapes drifting across
+                val x = inner.left + frac(time * 0.05f + k * 0.5f + side * 0.2f) * (inner.width * 1.6f) - inner.width * 0.3f
+                val c = Offset(x, inner.top + inner.height * (0.4f + 0.2f * k))
+                val r = inner.width * 0.3f
+                drawCircle(
+                    Brush.radialGradient(listOf(tint.copy(alpha = 0.35f * strength), Color.Transparent), c, r),
+                    r, c, blendMode = BlendMode.Plus
+                )
+            }
+        }
+    }
+}
+
+// The part after the decimal point (0..1), for repeating motions
+private fun frac(x: Float) = x - kotlin.math.floor(x)
+
+// Occasions in the eyes: confetti (birthday, new year), snow (Christmas), a pumpkin-orange
+// glow (Halloween), soft pink with little rising hearts (Valentine's). `strength` fades it.
+fun DrawScope.drawOccasion(eye: EyeShape, ringWidth: Float, kind: String, strength: Float, time: Float, side: Int) {
+    when (kind) {
+        "christmas" -> drawWeather(eye, ringWidth, "snow", true, strength, time, side)
+        "halloween" -> {
+            val orange = Color(0xFFFF9A3C)
+            val flicker = 0.85f + 0.15f * sin(time * 9f + side) * sin(time * 3.7f)
+            ring(eye, orange, ringWidth * 1.05f, 0.9f * strength, blend = BlendMode.Multiply)
+            ring(eye, orange, ringWidth * 2.6f, 0.2f * strength * flicker)
+        }
+        "valentine" -> {
+            val pink = Color(0xFFFF8FC8)
+            ring(eye, pink, ringWidth * 1.05f, 0.8f * strength, blend = BlendMode.Multiply)
+            ring(eye, pink, ringWidth * 2.2f, 0.14f * strength)
+            for (k in 0 until 3) {  // little hearts floating up beside the eye
+                val p = frac(time * 0.25f + k / 3f + side * 0.17f)
+                val c = Offset(
+                    eye.x + side * eye.width * 0.55f + sin(p * 6f + k) * ringWidth * 0.5f,
+                    eye.y + eye.height * 0.3f - p * eye.height * 0.9f
+                )
+                drawHeart(c, ringWidth * (0.5f + 0.4f * p), pink, sin(p * PI_F) * strength)
+            }
+        }
+        else -> {  // confetti for birthdays and new year
+            val colors = listOf(
+                Color(0xFFFF6B9A), Color(0xFFFFD166), Color(0xFF06D6A0), Color(0xFF4CC9F0), Color(0xFFB388FF)
+            )
+            val spread = eye.width * 0.9f
+            for (k in 0 until 14) {
+                val seed = k * 0.618f + side * 0.37f
+                val x = eye.x + (frac(seed * 5.3f) - 0.5f) * spread * 2f + sin(time * 2f + k) * ringWidth * 0.3f
+                val y = eye.y - eye.height * 0.9f + frac(time * 0.18f + seed) * eye.height * 1.8f
+                val size = ringWidth * 0.22f
+                rotate(time * 120f + k * 40f, pivot = Offset(x, y)) {
+                    drawRect(
+                        colors[k % colors.size], Offset(x - size, y - size / 2f), Size(size * 2f, size),
+                        alpha = 0.85f * strength, blendMode = BlendMode.Plus
+                    )
+                }
+            }
+        }
+    }
+}
+
+private const val PI_F = 3.14159265f
+
+// A small soft heart centered at c
+private fun DrawScope.drawHeart(c: Offset, size: Float, color: Color, alpha: Float) {
+    if (alpha <= 0.01f) return
+    val h = Path().apply {
+        moveTo(c.x, c.y + size * 0.35f)
+        cubicTo(c.x - size, c.y - size * 0.2f, c.x - size * 0.45f, c.y - size * 0.9f, c.x, c.y - size * 0.35f)
+        cubicTo(c.x + size * 0.45f, c.y - size * 0.9f, c.x + size, c.y - size * 0.2f, c.x, c.y + size * 0.35f)
+        close()
+    }
+    drawPath(h, color, alpha = alpha.coerceIn(0f, 1f), blendMode = BlendMode.Plus)
+}
+
+// State colors for the screen border (see Face): only for states where a color means something
+val STATE_RED = Color(0xFFFF5A6A)     // not listening: privacy mode, or after a "shh"
+val STATE_GREEN = Color(0xFF5CFF9D)   // a timer is running
+val STATE_AMBER = Color(0xFFFFC857)   // a reminder or calendar event is coming up
+val STATE_VIOLET = Color(0xFFB794FF)  // a focus session
+val STATE_BLUE = Color(0xFF5AB8FF)    // a coding agent on your computer is waiting for you
+val RING_COLOR = Color(0xFFBFEFFF)    // the countdown ring: the eyes' own soft cyan
+
+// A soft glow around the edge of the whole screen in a state color: several rounded outlines,
+// fading inward. `corner` matches the phone's rounded screen corners.
+fun DrawScope.drawScreenBorder(color: Color, strength: Float, width: Float, corner: Float) {
+    val steps = 8
+    val step = width / steps
+    for (k in 0 until steps) {
+        val inset = step * (k + 0.5f)
+        val fade = 1f - k / steps.toFloat()
+        drawRoundRect(
+            color, Offset(inset, inset), Size(size.width - inset * 2f, size.height - inset * 2f),
+            CornerRadius((corner - inset).coerceAtLeast(0f)),
+            alpha = (if (k == 0) 0.7f else 0.22f * fade * fade) * strength, style = Stroke(step)
+        )
+    }
+}
+
+// Music playing: the eye takes on the album art's colour (the white core is tinted, with a
+// soft glow of the colour around it). `strength` fades it in and out (0..1).
+fun DrawScope.drawTint(eye: EyeShape, ringWidth: Float, color: Color, strength: Float) {
+    ring(eye, color, ringWidth * 1.05f, 0.7f * strength, blend = BlendMode.Multiply)
+    ring(eye, color, ringWidth * 2.2f, 0.14f * strength)
+}
+
+// Waiting for Gemini: a small comet of light circling in the top corner, its tail fading
+// behind it. `strength` fades it in and out (0..1).
+fun DrawScope.drawThinking(c: Offset, r: Float, time: Float, strength: Float) {
+    val box = Offset(c.x - r, c.y - r)
+    val line = r * 0.24f
+    // the faint track it runs round
+    drawCircle(Color.White, r, c, alpha = 0.07f * strength, style = Stroke(line * 0.6f))
+    val head = (time * 330f) % 360f
+    val tail = 220f
+    val pieces = 18
+    for (k in 0 until pieces) {
+        val f = (k + 1) / pieces.toFloat()  // 0 at the end of the tail, 1 at the head
+        drawArc(
+            RING_COLOR, head - tail + tail * k / pieces, tail / pieces + 1f, false, box, Size(r * 2f, r * 2f),
+            alpha = strength * f * f * 0.9f, style = Stroke(line, cap = StrokeCap.Butt), blendMode = BlendMode.Plus
+        )
+    }
+    val angle = Math.toRadians(head.toDouble())
+    val dot = Offset(c.x + r * cos(angle).toFloat(), c.y + r * sin(angle).toFloat())
+    drawCircle(
+        Brush.radialGradient(listOf(Color.White.copy(alpha = 0.6f * strength), Color.Transparent), dot, line * 2.4f),
+        line * 2.4f, dot, blendMode = BlendMode.Plus
+    )
+    drawCircle(Color.White, line * 0.7f, dot, alpha = strength, blendMode = BlendMode.Plus)
+}
+
+// A Wi-Fi symbol with a line through it (no internet), centered at c, about 2 × r wide
+fun DrawScope.drawOfflineIcon(c: Offset, r: Float) {
+    val gray = Color(0xFFB0B8C0)
+    val line = r * 0.16f
+    val base = Offset(c.x, c.y + r * 0.6f)
+    for (k in 1..3) {  // three arcs fanning up from the base point
+        val radius = r * 0.45f * k
+        drawArc(
+            gray, 225f, 90f, false,
+            Offset(base.x - radius, base.y - radius), Size(radius * 2f, radius * 2f),
+            alpha = 0.75f, style = Stroke(line, cap = StrokeCap.Round)
+        )
+    }
+    drawCircle(gray, line * 0.9f, base, alpha = 0.75f)
+    // the line through it
+    drawLine(
+        Color(0xFFFF5A6A), Offset(c.x - r, c.y - r * 0.8f), Offset(c.x + r, c.y + r * 0.9f),
+        strokeWidth = line, alpha = 0.85f, cap = StrokeCap.Round
+    )
+}
