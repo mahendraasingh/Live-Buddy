@@ -230,3 +230,236 @@ class DeskLink(private val settings: Settings) {
             }
             404 -> Result.failure(Exception("Orbit Desk on the computer is an older version: update it"))
             else -> Result.failure(Exception(problem(answer)))
+        }
+    } catch (e: DeskProblem) {
+        Result.failure(e)
+    } catch (e: Exception) {
+        Result.failure(Exception("couldn't reach the computer (is Orbit Desk running?)"))
+    }
+
+    private fun problem(answer: Answer): String {
+        val error = try {
+            JSONObject(String(answer.body)).optString("error")
+        } catch (e: Exception) {
+            ""
+        }
+        return when {
+            // What Orbit Desk before pairing (version 2) says to a request without its code
+            answer.status == 401 && error == "wrong pairing code" ->
+                "Orbit Desk on the computer is an older version: update Orbit Desk on the computer"
+            answer.status == 401 -> error.ifBlank { "not paired: tap Pair again" }
+            answer.status == 423 -> "sharing is paused on the computer"
+            answer.status == 429 -> "too many wrong codes; wait a minute"
+            else -> error.ifBlank { "the computer answered ${answer.status}" }
+        }
+    }
+
+    // A request only this paired phone can make: signed with the shared secret, with the time and
+    // a one-off random nonce, so a copy of it is useless to anyone else. The answer is decrypted;
+    // one that was changed on the way (or isn't encrypted) is refused.
+    private fun signedGet(path: String, readTimeoutMs: Int = 10_000): Answer {
+        val secret = settings.deskSecret
+        if (secret.isBlank()) {
+            // A code but no secret: paired the old way, before Orbit Desk version 3
+            throw DeskProblem(
+                if (settings.deskCode.isNotBlank()) "Orbit Desk was updated: tap Pair again"
+                else "not paired yet: type the code Orbit Desk shows and tap Pair"
+            )
+        }
+        val key = unb64(secret)
+        val authKey = DeskCrypto.hkdf(key, null, "auth".toByteArray())
+        val encKey = DeskCrypto.hkdf(key, null, "enc".toByteArray())
+        val time = (System.currentTimeMillis() / 1000).toString()
+        val nonce = DeskCrypto.hex(DeskCrypto.random(16))
+        val noBody = DeskCrypto.hex(DeskCrypto.sha256(ByteArray(0)))
+        val sig = DeskCrypto.hex(DeskCrypto.hmac(authKey, "GET\n$path\n$time\n$nonce\n$noBody".toByteArray()))
+        val answer = request(
+            "GET", path, null,
+            mapOf(
+                "X-Orbit-Device" to settings.deskDeviceId, "X-Orbit-Time" to time,
+                "X-Orbit-Nonce" to nonce, "X-Orbit-Sig" to sig
+            ),
+            readTimeoutMs
+        )
+        if (answer.status != 200) return answer
+        val notTrusted = "the computer's answer didn't check out (changed on the way?), so it was ignored"
+        if (answer.headers["x-orbit-enc"] != "1") throw DeskProblem(notTrusted)
+        val plain = try {
+            DeskCrypto.open(encKey, answer.body, sig.toByteArray())
+        } catch (e: GeneralSecurityException) {
+            throw DeskProblem(notTrusted)
+        } catch (e: IllegalArgumentException) {
+            throw DeskProblem(notTrusted)
+        }
+        return Answer(200, answer.headers, plain)
+    }
+
+    // One small HTTP request; returns the status code, headers (lower-case names) and body
+    private fun request(
+        method: String,
+        path: String,
+        body: ByteArray? = null,
+        headers: Map<String, String> = emptyMap(),
+        readTimeoutMs: Int = 10_000
+    ): Answer {
+        val address = settings.deskAddress.trim()
+        val host = address.substringBefore(':')
+        val port = address.substringAfter(':', "").toIntOrNull() ?: DESK_PORT
+        if (host.isBlank()) throw DeskProblem("no computer address yet: tap Find my computer")
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(host, port), 3000)
+            socket.soTimeout = readTimeoutMs
+            val head = StringBuilder("$method $path HTTP/1.0\r\nHost: $host\r\n")
+            headers.forEach { (name, value) -> head.append("$name: $value\r\n") }
+            if (body != null) {
+                head.append("Content-Type: application/json\r\nContent-Length: ${body.size}\r\n")
+            }
+            head.append("\r\n")
+            val out = socket.getOutputStream()
+            out.write(head.toString().toByteArray())
+            if (body != null) out.write(body)
+            out.flush()
+            // HTTP/1.0: the computer closes the connection when it's done
+            val all = ByteArrayOutputStream()
+            val input = socket.getInputStream()
+            val buffer = ByteArray(16 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                all.write(buffer, 0, n)
+                if (all.size() > 12_000_000) throw IllegalStateException("answer too big")
+            }
+            val bytes = all.toByteArray()
+            val split = indexOf(bytes, "\r\n\r\n".toByteArray())
+            if (split < 0) throw IllegalStateException("odd answer from the computer")
+            val lines = String(bytes, 0, split).lines()
+            val status = lines.first().split(" ").getOrNull(1)?.toIntOrNull()
+                ?: throw IllegalStateException("odd answer from the computer")
+            val answerHeaders = lines.drop(1).filter { ':' in it }.associate {
+                it.substringBefore(':').trim().lowercase() to it.substringAfter(':').trim()
+            }
+            return Answer(status, answerHeaders, bytes.copyOfRange(split + 4, bytes.size))
+        }
+    }
+
+    private fun indexOf(haystack: ByteArray, needle: ByteArray): Int {
+        outer@ for (i in 0..haystack.size - needle.size) {
+            for (j in needle.indices) if (haystack[i + j] != needle[j]) continue@outer
+            return i
+        }
+        return -1
+    }
+
+    private fun b64(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
+    private fun unb64(text: String): ByteArray = try {
+        Base64.getDecoder().decode(text)
+    } catch (e: IllegalArgumentException) {
+        throw DeskProblem("odd answer from the computer")
+    }
+}
+
+// The cryptography for Orbit Desk, from Android's built-in java.security and javax.crypto (no
+// extra libraries). Kept apart from DeskLink so it can be tested on its own.
+object DeskCrypto {
+    private val randomness = SecureRandom()
+
+    fun random(size: Int) = ByteArray(size).also { randomness.nextBytes(it) }
+
+    // A new P-256 key pair (the curve also called secp256r1), used for one pairing only
+    fun newKeyPair(): KeyPair = KeyPairGenerator.getInstance("EC").run {
+        initialize(ECGenParameterSpec("secp256r1"))
+        generateKeyPair()
+    }
+
+    // Java hands out public keys wrapped in a longer format (X.509); Orbit Desk swaps just the
+    // point itself: 0x04, then x and y as 32 bytes each ("uncompressed", 65 bytes in all)
+    fun rawPublicKey(key: ECPublicKey): ByteArray =
+        byteArrayOf(4) + fixed32(key.w.affineX) + fixed32(key.w.affineY)
+
+    // The other way, after checking the point really is on the curve (a bad point is a known
+    // way to trick a key swap into leaking secrets)
+    fun publicKeyFromRaw(raw: ByteArray, params: ECParameterSpec): PublicKey {
+        require(raw.size == 65 && raw[0] == 4.toByte()) { "not an uncompressed P-256 point" }
+        val x = BigInteger(1, raw.copyOfRange(1, 33))
+        val y = BigInteger(1, raw.copyOfRange(33, 65))
+        val p = (params.curve.field as ECFieldFp).p
+        val onCurve = x < p && y < p &&
+            y.multiply(y).mod(p) == x.pow(3).add(params.curve.a.multiply(x)).add(params.curve.b).mod(p)
+        require(onCurve) { "the computer's key isn't on the curve" }
+        return KeyFactory.getInstance("EC").generatePublic(ECPublicKeySpec(ECPoint(x, y), params))
+    }
+
+    // The secret both sides get from the key swap (ECDH): 32 bytes
+    fun sharedSecret(mine: KeyPair, theirRaw: ByteArray): ByteArray {
+        val theirs = publicKeyFromRaw(theirRaw, (mine.public as ECPublicKey).params)
+        val agreement = KeyAgreement.getInstance("ECDH")
+        agreement.init(mine.private)
+        agreement.doPhase(theirs, true)
+        return leftPad(agreement.generateSecret(), 32)
+    }
+
+    // Everything swapped while pairing, in a fixed order, each part after its length (4 bytes),
+    // so two different swaps can never produce the same bytes. Must match orbit_desk.py.
+    fun transcript(vararg parts: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        for (part in parts) {
+            out.write(byteArrayOf((part.size ushr 24).toByte(), (part.size ushr 16).toByte(),
+                (part.size ushr 8).toByte(), part.size.toByte()))
+            out.write(part)
+        }
+        return out.toByteArray()
+    }
+
+    fun sha256(data: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(data)
+
+    fun hmac(key: ByteArray, data: ByteArray): ByteArray = Mac.getInstance("HmacSHA256").run {
+        init(SecretKeySpec(key, "HmacSHA256"))
+        doFinal(data)
+    }
+
+    // HKDF with SHA-256 (RFC 5869), which turns one secret into separate keys for separate
+    // jobs. Android has no built-in HKDF, but it's just two steps of HMAC. A missing salt means
+    // 32 zero bytes, as the standard says.
+    fun hkdf(key: ByteArray, salt: ByteArray?, info: ByteArray, length: Int = 32): ByteArray {
+        val prk = hmac(salt ?: ByteArray(32), key)
+        val out = ByteArrayOutputStream()
+        var block = ByteArray(0)
+        var counter = 1
+        while (out.size() < length) {
+            block = hmac(prk, block + info + byteArrayOf(counter.toByte()))
+            out.write(block)
+            counter++
+        }
+        return out.toByteArray().copyOf(length)
+    }
+
+    // AES-256-GCM: a random 12-byte IV, then the encrypted bytes and their 16-byte tag. `aad`
+    // ties the answer to the request it answers (it's that request's signature).
+    fun seal(key: ByteArray, plain: ByteArray, aad: ByteArray): ByteArray {
+        val iv = random(12)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+        cipher.updateAAD(aad)
+        return iv + cipher.doFinal(plain)
+    }
+
+    // Throws if anything was changed, or it was made with another key or for another request
+    fun open(key: ByteArray, sealed: ByteArray, aad: ByteArray): ByteArray {
+        require(sealed.size >= 12 + 16) { "too short to be encrypted" }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, sealed, 0, 12))
+        cipher.updateAAD(aad)
+        return cipher.doFinal(sealed, 12, sealed.size - 12)
+    }
+
+    fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+    // BigInteger gives as few bytes as it needs (sometimes with an extra 0 in front): make it 32
+    private fun fixed32(n: BigInteger): ByteArray {
+        val bytes = n.toByteArray()
+        return if (bytes.size > 32) bytes.copyOfRange(bytes.size - 32, bytes.size) else leftPad(bytes, 32)
+    }
+
+    private fun leftPad(bytes: ByteArray, size: Int): ByteArray =
+        if (bytes.size >= size) bytes else ByteArray(size - bytes.size) + bytes
+}
