@@ -874,3 +874,858 @@ class GeminiLive(
                         .put(
                             "properties", JSONObject()
                                 .put("month", JSONObject().put("type", "integer"))
+                                .put("day", JSONObject().put("type", "integer"))
+                        )
+                        .put("required", JSONArray().put("month").put("day"))
+                )
+                .put("behavior", "NON_BLOCKING")
+        )
+
+        // Turning the head when asked (with the neck)
+        if (settings.neckOn) {
+            functions.put(
+                JSONObject()
+                    .put("name", "turn_head")
+                    .put(
+                        "description",
+                        "Turn your head when they ask you to look somewhere: \"look to your left\", \"look up a " +
+                            "bit\", \"turn right\", \"look over there by the window\" (if you don't know which way, " +
+                            "ask). Left and right are as THEY see you: \"your left\" is THEIR right. You hold the " +
+                            "pose about 30 seconds, then go back to watching them; \"look at me\" / \"face me\" = direction me " +
+                            "(if you can't see them, you look for them first). " +
+                            "If they want you to see or describe what's there, call look afterwards."
+                    )
+                    .put(
+                        "parameters", JSONObject()
+                            .put("type", "object")
+                            .put(
+                                "properties", JSONObject()
+                                    .put(
+                                        "direction", JSONObject().put("type", "string")
+                                            .put("enum", JSONArray().put("left").put("right").put("up").put("down").put("me"))
+                                    )
+                                    .put(
+                                        "amount", JSONObject().put("type", "string")
+                                            .put("enum", JSONArray().put("little").put("more").put("far"))
+                                            .put("description", "little ≈ 10°, more ≈ 25° (default), far = as far as you can")
+                                    )
+                            )
+                            .put("required", JSONArray().put("direction"))
+                    )
+            )
+        }
+
+        // Finding the computer screen and fine-tuning where it is (with the neck)
+        if (settings.neckOn && settings.screenLookOn) {
+            functions.put(
+                command(
+                    "find_screen",
+                    "Look around for the person's computer screen, when they ask you to find it (or " +
+                        "you need to and haven't yet). It takes about a minute; say you'll have a " +
+                        "look, and you'll be told when you've found it."
+                )
+            )
+            functions.put(
+                JSONObject()
+                    .put("name", "aim_screen")
+                    .put(
+                        "description",
+                        "Turn your head a little while they guide you onto their computer screen: " +
+                            "\"a bit left\", \"more right\", \"up\", \"down\". Left and right are as THEY see you." +
+                            if (settings.screenBackCamera) " You look at the screen with the camera on the BACK of " +
+                                "your head, so they're steering where the back of your head points: pass on " +
+                                "the direction exactly as they say it." else ""
+                    )
+                    .put(
+                        "parameters", JSONObject()
+                            .put("type", "object")
+                            .put(
+                                "properties", JSONObject()
+                                    .put(
+                                        "direction", JSONObject().put("type", "string")
+                                            .put("enum", JSONArray().put("left").put("right").put("up").put("down"))
+                                    )
+                                    .put(
+                                        "amount", JSONObject().put("type", "string")
+                                            .put("enum", JSONArray().put("little").put("more"))
+                                    )
+                            )
+                            .put("required", JSONArray().put("direction"))
+                    )
+                    .put("behavior", "NON_BLOCKING")
+            )
+            functions.put(
+                command(
+                    "save_screen_spot",
+                    "Remember where their screen is, when they say you're pointing at it (\"perfect\", \"that's it\")."
+                )
+            )
+        }
+        if (functions.length() > 0) tools.put(JSONObject().put("functionDeclarations", functions))
+        if (usingSearch) tools.put(JSONObject().put("googleSearch", JSONObject()))
+
+        val setup = JSONObject()
+            .put("model", "models/$GEMINI_MODEL")
+            // Lets conversations run past Google's ~15 minute limit by trimming the oldest part
+            .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
+            // Ask for handles so a conversation can continue on a new connection
+            .put(
+                "sessionResumption",
+                resumeHandle?.let { JSONObject().put("handle", it) } ?: JSONObject()
+            )
+            .put(
+                "generationConfig", JSONObject()
+                    .put("responseModalities", JSONArray().put("AUDIO"))
+                    // Replies that suit how you sound (calm, excited…)
+                    .apply { if (usingNatural) put("enableAffectiveDialog", true) }
+                    .put(
+                        "speechConfig", JSONObject().put(
+                            "voiceConfig", JSONObject().put(
+                                "prebuiltVoiceConfig", JSONObject().put("voiceName", settings.voice)
+                            )
+                        )
+                    )
+            )
+            .put(
+                "systemInstruction", JSONObject().put(
+                    "parts", JSONArray().put(JSONObject().put("text", instructions()))
+                )
+            )
+        // It may stay quiet when something isn't meant for it (you talking to someone else)
+        if (usingNatural) setup.put("proactivity", JSONObject().put("proactiveAudio", true))
+        if (tools.length() > 0) setup.put("tools", tools)
+        // Ask for a text copy of what it says, for captions
+        setup.put("outputAudioTranscription", JSONObject())
+        // ...and of what you say, for the conversation diary
+        // Always on: it's how Orbit tells your words from a noise (only kept if the diary is on)
+        setup.put("inputAudioTranscription", JSONObject())
+        return JSONObject().put("setup", setup).toString()
+    }
+
+    // The personality from settings, plus what Orbit needs to know about right now
+    private fun instructions() = buildString {
+        append("Your name is ${settings.companionName.trim().ifBlank { "Orbit" }}. ")
+        append(
+            "People call you Orbit or Orby. \"Orby\" isn't a real word, so it often comes through as " +
+                "\"or B\", \"a or b\", \"hi or B\", \"Orbie\" or \"Aubrey\": when you hear anything " +
+                "like that, it's just your name, never a question about options. "
+        )
+        append(settings.personality)
+        append("\n\n$TRUTHFUL")
+        if (wokenByName) {
+            append(
+                "\n\nThey've just called you by name to start this conversation, and usually say what " +
+                    "they want in the same breath. Don't greet them or say hello: answer what they ask " +
+                    "straight away. If they haven't asked anything yet, wait quietly for them to."
+            )
+        }
+        append("\n\n$LANGUAGE_RULE")
+        append("\n\n$QUIET_RULES")
+        val now = ZonedDateTime.now()
+            .format(DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, h:mm a (zzzz)", Locale.getDefault()))
+        append("\n\nIt is currently $now.")
+        if (settings.expressions) {
+            append(
+                "\n\nYou have expressive eyes. Call the express tool often and naturally while " +
+                    "you talk, the way a face reacts in conversation: happy when pleased, " +
+                    "surprised by news, curious when asking, nod when agreeing. Expressions are silent " +
+                    "body language: never say an expression's name or describe what your eyes or head " +
+                    "are doing (never \"happy face\", \"nod\", \"wink\"), and never mention the tool. " +
+                    "When they ask you to make a face, just make it, and say something natural or nothing."
+            )
+        }
+        append(
+            "\n\nYour tools work silently in the background. Never say a tool's name, its settings or " +
+                "its result word for word; just carry on talking naturally."
+        )
+        if (usingSearch) append("\n\nYou can search the web for current information like news and scores.")
+        append(
+            "\n\nFor the weather, always use get_weather (never search). " + if (settings.weatherTown.isBlank()) {
+                "You don't know where they live yet: if they ask about the weather, ask which town or city " +
+                    "they're in, then save it with set_location (once; it's remembered)."
+            } else {
+                "They're in ${settings.weatherTown}; if they say they've moved, use set_location."
+            }
+        )
+        if (settings.vision) {
+            append(
+                "\n\nYou can see through your camera with the look tool, but only look when " +
+                    "the person asks you to see something. To see what's on their desk, look down. " +
+                    "Taking the photo takes a moment, so as you look, say a few words so they know " +
+                    "it's happening (\"Let me have a look…\", \"Ooh, let me see\"), in your own words, " +
+                    "then wait for the photo. You only see what's in the photo you're given after " +
+                    "each look: never describe anything before it arrives or anything you haven't been shown."
+            )
+        }
+        if (canSeeScreens()) {
+            append(
+                "\n\nYou can also see their computer screen with look_at_screen, but only when " +
+                    "they ask you to look at it. Be helpful about what's there, and don't read out " +
+                    "private details (passwords, other people's messages) unless they ask."
+            )
+        }
+        val pending = settings.reminderList()
+        if (pending.isNotEmpty()) {
+            val clock = DateTimeFormatter.ofPattern("EEE h:mm a", Locale.getDefault())
+            append("\n\nReminders you've set for them:")
+            pending.forEach { (at, what) ->
+                val time = java.time.Instant.ofEpochMilli(at).atZone(java.time.ZoneId.systemDefault())
+                append("\n- ${clock.format(time)}: $what")
+            }
+        }
+        if (settings.memoryOn) {
+            val name = settings.userName.trim()
+            if (name.isNotEmpty()) {
+                append(
+                    "\n\nThe person you're talking with is called $name. Use their name only now and " +
+                        "then (once in a while, not in every reply); it sounds more natural."
+                )
+            } else {
+                append(
+                    "\n\nYou don't know the person's name yet. If it fits naturally, ask, " +
+                        "then save it with set_user_name."
+                )
+            }
+            if (notesAtStart.isNotEmpty()) {
+                append("\n\nWhat you remember from earlier conversations (dated notes):")
+                notesAtStart.forEachIndexed { i, note -> append("\n${i + 1}. $note") }
+            }
+            append(
+                "\n\nWhen you learn something worth remembering about the person (what they like, " +
+                    "their plans, people and pets in their life, how things went), save it with the " +
+                    "remember tool as a short note. Don't save things you already remember. If they " +
+                    "ask you to forget something, use the forget tool with the note's number. " +
+                    "Never mention the tools."
+            )
+        }
+        // Your friendship so far
+        settings.daysKnown()?.let { days ->
+            append("\n\nYou first met them on ${settings.firstMet} ")
+            append(
+                when (days) {
+                    0L -> "(today!)."
+                    1L -> "(yesterday)."
+                    else -> "($days days ago)."
+                }
+            )
+            append(
+                " Let your friendship show and grow: the longer you've known them, the more " +
+                    "familiar and playful you can be. Now and then, bring back a shared moment or a " +
+                    "running joke from what you remember."
+            )
+            if (settings.memoryOn) {
+                append(
+                    " When a joke or little ritual between you sticks, save it with remember, " +
+                        "starting the note with \"Joke:\" or \"Ritual:\"."
+                )
+            }
+        }
+        // Focus, birthday, the week's moments, and what MainActivity knows (people, calendar)
+        if (settings.focusing()) {
+            append(
+                "\n\nThey're in a focus session right now: keep it very short and calm, and help " +
+                    "them get back to it."
+            )
+        }
+        if (settings.birthday.isNotBlank()) append("\n\nTheir birthday is on ${settings.birthday} (month-day).")
+        val week = java.time.LocalDate.now().minusDays(7).toString()
+        val moments = settings.momentList().filter { it.take(10) >= week }.takeLast(25)
+        if (moments.isNotEmpty()) {
+            append("\n\nLittle moments from this past week (for \"what did we do this week?\"):")
+            moments.forEach { append("\n- $it") }
+        }
+        if (settings.memoryOn && settings.diaryOn) {
+            val recent = settings.diaryList().takeLast(20)
+            if (recent.isNotEmpty()) {
+                append(
+                    "\n\nYour diary of recent conversations with them (newest last). Use it like a friend " +
+                        "would: pick up threads (\"how did the neck build go?\"), don't recite it. Older " +
+                        "entries: search_diary."
+                )
+                recent.forEach { append("\n- $it") }
+            }
+        }
+        val extra = extraContext()
+        if (extra.isNotBlank()) append("\n\n$extra")
+        if (settings.innerLifeOn) {
+            append("\n\nYou have a little life of your own between conversations.")
+            if (settings.hobby.isNotBlank()) {
+                append(" Your hobby is ${settings.hobby}, and you do a bit of homework on it each day.")
+            }
+            val recent = settings.journalNotes().takeLast(5)
+            if (recent.isNotEmpty()) {
+                append(" Your recent journal:")
+                recent.forEach { append("\n- $it") }
+            }
+            append(
+                "\nWhen it fits, or when asked what you've been up to, share something from it in " +
+                    "a sentence or two, like a friend would. Don't take over the conversation with it."
+            )
+        }
+    }
+
+    // A tool Gemini waits on for an answer (to say what happened); properties may be null
+    private fun blocking(name: String, description: String, properties: JSONObject?) = JSONObject()
+        .put("name", name)
+        .put("description", description)
+        .apply {
+            if (properties != null) {
+                put(
+                    "parameters", JSONObject()
+                        .put("type", "object")
+                        .put("properties", properties)
+                        .put("required", JSONArray().apply { properties.keys().forEach { put(it) } })
+                )
+            }
+        }
+
+    // A tool with no inputs, for Gemini to call while it keeps talking
+    private fun command(name: String, description: String) = JSONObject()
+        .put("name", name)
+        .put("description", description)
+        .put("behavior", "NON_BLOCKING")
+
+    // A simple tool with one input, for Gemini to call while it keeps talking
+    private fun function(name: String, description: String, input: String, type: String, help: String) =
+        JSONObject()
+            .put("name", name)
+            .put("description", description)
+            .put(
+                "parameters", JSONObject()
+                    .put("type", "object")
+                    .put(
+                        "properties", JSONObject().put(
+                            input, JSONObject().put("type", type).put("description", help)
+                        )
+                    )
+                    .put("required", JSONArray().put(input))
+            )
+            .put("behavior", "NON_BLOCKING")
+
+    // The "express" tool: Gemini calls it to show a feeling or gesture with the eyes.
+    // NON_BLOCKING means it keeps talking while the eyes act it out.
+    private fun expressTool() = JSONObject()
+        .put("name", "express")
+        .put("description", "Show a feeling or gesture with your eyes. Silent: never say the expression's name out loud.")
+        .put(
+            "parameters", JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties", JSONObject().put(
+                        "expression", JSONObject()
+                            .put("type", "string")
+                            .put("enum", JSONArray(EXPRESSIONS))
+                    )
+                )
+                .put("required", JSONArray().put("expression"))
+        )
+        .put("behavior", "NON_BLOCKING")
+
+    private fun handle(webSocket: WebSocket, text: String) {
+        if (webSocket != socket) return  // message from an old conversation
+        val message = JSONObject(text)
+        if (message.has("setupComplete")) {
+            readyAt = System.currentTimeMillis()
+            ready = true
+            if (warm) return  // connected early: waits quietly to see if its name comes
+            retries = 0
+            lastActivity = System.currentTimeMillis()
+            status = "Listening… (tap to end)"
+            greeting?.let {
+                say(webSocket, it)
+                greeting = null
+            }
+            synchronized(earlySound) {
+                earlySound.forEach { sendAudio(webSocket, it) }
+                earlySound.clear()
+            }
+        }
+        message.optJSONObject("sessionResumptionUpdate")?.let { update ->
+            val handle = update.optString("newHandle")
+            if (update.optBoolean("resumable") && handle.isNotBlank()) resumeHandle = handle
+        }
+        if (message.has("goAway")) {
+            reconnect(webSocket)
+            return
+        }
+        message.optJSONObject("toolCall")?.let { answerTools(webSocket, it) }
+
+        val content = message.optJSONObject("serverContent") ?: return
+        // You talked over it: stop its voice right away
+        if (content.optBoolean("interrupted")) {
+            speaker.stop()
+            replyFinished = true
+        }
+        content.optJSONObject("inputTranscription")?.optString("text")?.let { words ->
+            addToTranscript("Them", words)
+            ConvoLog.heard(words)
+            if (words.isNotBlank()) {  // real words, not just a noise: now it waits for the reply
+                lastActivity = System.currentTimeMillis()
+                if (!speaker.busy()) waitingForReply = true
+            }
+        }
+        content.optJSONObject("outputTranscription")?.optString("text")?.let { words ->
+            addToTranscript("Orbit", words)
+            ConvoLog.said(words)
+            if (replyFinished) caption = ""
+            replyFinished = false
+            caption = (caption + words).takeLast(160)
+            captionAt = System.currentTimeMillis()
+        }
+        if (content.optBoolean("turnComplete")) replyFinished = true
+        val parts = content.optJSONObject("modelTurn")?.optJSONArray("parts") ?: return
+        for (i in 0 until parts.length()) {
+            val audio = parts.getJSONObject(i).optJSONObject("inlineData") ?: continue
+            waitingForReply = false
+            lastActivity = System.currentTimeMillis()
+            speaker.play(Base64.decode(audio.getString("data"), Base64.DEFAULT))
+        }
+    }
+
+    // Sends Orbit a typed message, as if you'd said it (used for the greeting)
+    private fun say(webSocket: WebSocket, text: String) {
+        val turn = JSONObject()
+            .put("role", "user")
+            .put("parts", JSONArray().put(JSONObject().put("text", text)))
+        webSocket.send(
+            JSONObject().put(
+                "clientContent", JSONObject()
+                    .put("turns", JSONArray().put(turn))
+                    .put("turnComplete", true)
+            ).toString()
+        )
+    }
+
+    // Gemini called one of our tools: act it out, then tell Gemini it's done
+    private fun answerTools(webSocket: WebSocket, toolCall: JSONObject) {
+        val calls = toolCall.optJSONArray("functionCalls") ?: return
+        val answers = JSONArray()
+        for (i in 0 until calls.length()) {
+            val call = calls.getJSONObject(i)
+            val name = call.optString("name")
+            val args = call.optJSONObject("args") ?: JSONObject()
+            ConvoLog.tool(name, args.toString())
+            if (name == "look") {
+                // answers by itself once the photo is ready
+                lookAndAnswer(webSocket, call, down = args.optString("where") == "down")
+                continue
+            }
+            if (name == "look_at_screen") {
+                lookAtScreen(webSocket, call)  // answers by itself once the picture is in
+                continue
+            }
+            if (name in MUSIC_TOOLS || name in WEATHER_TOOLS) {
+                // Answered on its own thread (the internet can take a moment), then sent by itself
+                thread(name = "slow-tool") {
+                    val result = try {
+                        if (name in WEATHER_TOOLS) {
+                            onWeather?.invoke(name, args) ?: "Weather isn't available"
+                        } else {
+                            (onMusic?.invoke(name, args) ?: "Music isn't available") +
+                                " (Reply in a couple of words at most, or not at all.)"
+                        }
+                    } catch (e: Exception) {
+                        "That didn't work: ${e.message}"
+                    }
+                    val answer = JSONObject()
+                        .put("name", name)
+                        .put("response", JSONObject().put("result", result))
+                    if (call.has("id")) answer.put("id", call.getString("id"))
+                    webSocket.send(
+                        JSONObject().put("toolResponse", JSONObject().put("functionResponses", JSONArray().put(answer))).toString()
+                    )
+                }
+                continue
+            }
+            if (name == "turn_head") {
+                // Answered once the head has got there, so a "look" right after sees the new view
+                onCommand?.invoke(name, args)
+                thread(name = "turn-head") {
+                    Thread.sleep(1200)
+                    val result = if (args.optString("direction") == "me") {
+                        // It may have to look for them: wait up to 8 more seconds
+                        var waited = 0
+                        while (!seesThem() && waited < 8000) {
+                            Thread.sleep(250)
+                            waited += 250
+                        }
+                        if (seesThem()) "You found them: you're facing them now." else
+                            "You looked around but can't see them. Say so, and ask them to step in front of you or say where they are."
+                    } else {
+                        "Done, you're looking to their ${args.optString("direction")}. Say a word at most."
+                    }
+                    val answer = JSONObject()
+                        .put("name", name)
+                        .put("response", JSONObject().put("result", result))
+                    if (call.has("id")) answer.put("id", call.getString("id"))
+                    webSocket.send(
+                        JSONObject().put("toolResponse", JSONObject().put("functionResponses", JSONArray().put(answer))).toString()
+                    )
+                }
+                continue
+            }
+            if (name == "check_view") {
+                val answer = JSONObject()
+                    .put("name", name)
+                    .put("response", JSONObject().put("result", presence()))
+                if (call.has("id")) answer.put("id", call.getString("id"))
+                answers.put(answer)
+                continue
+            }
+            if (name == "leave_message" || name == "get_messages") {
+                val result = if (name == "leave_message") {
+                    val to = args.optString("to").trim()
+                    val text = args.optString("message").trim()
+                    if (to.isEmpty() || text.isEmpty()) {
+                        "Ask who it's for and what to say."
+                    } else {
+                        settings.addMessage(to, args.optString("from").trim().ifBlank { settings.userName.ifBlank { "someone" } }, text)
+                        "Saved. You'll tell $to when you see them or they ask."
+                    }
+                } else {
+                    val list = settings.takeMessages(args.optString("name"))
+                    if (list.isEmpty()) "No messages for them." else "Pass these on now, naturally (who from, roughly when): " +
+                        list.joinToString(" ") { "From ${it.from} (${ago(it.at)}): \"${it.text}\"." }
+                }
+                val answer = JSONObject()
+                    .put("name", name)
+                    .put("response", JSONObject().put("result", result))
+                if (call.has("id")) answer.put("id", call.getString("id"))
+                answers.put(answer)
+                continue
+            }
+            if (name == "search_diary") {
+                val answer = JSONObject()
+                    .put("name", name)
+                    .put("response", JSONObject().put("result", searchDiary(args.optString("words"))))
+                if (call.has("id")) answer.put("id", call.getString("id"))
+                answers.put(answer)
+                continue
+            }
+            if (name == "set_reminder" || name == "cancel_reminder") {
+                val result = if (name == "set_reminder") setReminder(args) else cancelReminder(args)
+                onRemindersChanged?.invoke()
+                val answer = JSONObject()
+                    .put("name", name)
+                    .put("response", JSONObject().put("result", result))
+                if (call.has("id")) answer.put("id", call.getString("id"))
+                answers.put(answer)
+                continue
+            }
+            when (name) {
+                "express" -> {
+                    val chosen = args.optString("expression")
+                    if (chosen in EXPRESSIONS) showExpression(chosen)
+                }
+                "set_hobby" -> {
+                    val newHobby = args.optString("hobby").trim()
+                    if (newHobby.isNotEmpty()) settings.hobby = newHobby
+                }
+                "log_moment" -> {
+                    val note = args.optString("note").trim()
+                    if (note.isNotEmpty()) settings.addMoment(note)
+                }
+                "set_birthday" -> {
+                    val month = args.optInt("month")
+                    val day = args.optInt("day")
+                    if (month in 1..12 && day in 1..31) {
+                        settings.birthday = String.format(Locale.US, "%02d-%02d", month, day)
+                    }
+                }
+                "remember" -> {
+                    val note = args.optString("note").trim()
+                    if (note.isNotEmpty()) settings.addMemory(note)
+                }
+                "forget" -> {
+                    notesAtStart.getOrNull(args.optInt("number") - 1)?.let { settings.removeMemory(it) }
+                }
+                "set_user_name" -> {
+                    val newName = args.optString("name").trim()
+                    if (newName.isNotEmpty()) settings.userName = newName
+                }
+                else -> onCommand?.invoke(name, args)
+            }
+            // SILENT: Gemini doesn't need to say anything about it
+            val answer = JSONObject()
+                .put("name", name)
+                .put("response", JSONObject().put("result", "ok").put("scheduling", "SILENT"))
+            if (call.has("id")) answer.put("id", call.getString("id"))
+            answers.put(answer)
+        }
+        if (answers.length() > 0) {
+            webSocket.send(
+                JSONObject().put("toolResponse", JSONObject().put("functionResponses", answers)).toString()
+            )
+        }
+    }
+
+    // Works out when a reminder is due, saves it, and says what was set (for Gemini to confirm)
+    private fun setReminder(args: JSONObject): String {
+        val what = args.optString("what").trim().ifBlank { "Timer" }
+        val now = java.time.ZonedDateTime.now()
+        val due = when {
+            args.has("in_minutes") -> now.plusSeconds((args.optDouble("in_minutes", 0.0) * 60).toLong())
+            args.has("at") -> {
+                val time = try {
+                    java.time.LocalTime.parse(args.optString("at").trim())
+                } catch (e: Exception) {
+                    return "Couldn't understand the time. Ask them again."
+                }
+                var at = now.with(time).withSecond(0).withNano(0)
+                if (!at.isAfter(now)) at = at.plusDays(1)  // that time has passed today: tomorrow
+                at
+            }
+            else -> return "No time given. Ask them when."
+        }
+        if (!due.isAfter(now)) return "That time is now or already past. Ask them again."
+        settings.addReminder(due.toInstant().toEpochMilli(), what)
+        val clock = DateTimeFormatter.ofPattern("EEEE h:mm a", Locale.getDefault()).format(due)
+        return "Set: \"$what\" at $clock. Confirm it briefly."
+    }
+
+    private fun cancelReminder(args: JSONObject): String {
+        val words = args.optString("what").trim().lowercase()
+        val pending = settings.reminderList()
+        val gone = if (words == "all") pending else pending.filter { it.second.lowercase().contains(words) }
+        if (gone.isEmpty()) return "No reminder matched. Pending: ${pending.joinToString { it.second }.ifEmpty { "none" }}"
+        gone.forEach { settings.removeReminder(it) }
+        return "Cancelled: ${gone.joinToString { it.second }}."
+    }
+
+    // Takes a photo, shows it to Gemini, then tells Gemini the look is done.
+    // Looking down: the eyes look down and, with a neck, the head tilts down to the desk first.
+    private fun lookAndAnswer(webSocket: WebSocket, call: JSONObject, down: Boolean) {
+        val tilting = down && canLookDown()
+        // eyes widen (or look down): a visible sign it's taking a photo
+        if (down) showExpression("looking_down", 4000) else showExpression("looking")
+        status = "Looking…"
+        val askCamera = onLook
+        if (askCamera == null) {
+            answerLook(webSocket, call, "Your camera isn't available right now.")
+            return
+        }
+        val takePhoto = {
+            askCamera(true) { photo ->
+                if (webSocket != socket) return@askCamera  // the conversation ended meanwhile
+                val what = when {
+                    tilting -> "with your head tilted down toward their desk"
+                    down -> "straight ahead (you have no neck to tilt down, so the desk may not be in it)"
+                    else -> "straight ahead, at them"
+                }
+                // The photo goes into the conversation first, then the answer that it's there
+                if (photo != null) showPhoto(webSocket, photo, "This is the photo you just took with your camera, $what.")
+                val result = if (photo == null) {
+                    "You couldn't take a photo: your camera isn't available right now. Tell them you " +
+                        "can't see right now. Don't describe anything."
+                } else {
+                    "The photo you just took ($what) is in the conversation just above. $PHOTO_RULES" +
+                        if (down && !tilting) " If their desk isn't in the photo, tell them you can't see " +
+                            "it from here and offer to look if they hold things up to you." else ""
+                }
+                answerLook(webSocket, call, result)
+                status = "Listening… (tap to end)"
+            }
+        }
+        if (tilting) {
+            // Give the head a moment to get there before taking the photo
+            thread(name = "look-down") {
+                Thread.sleep(1200)
+                takePhoto()
+            }
+        } else {
+            takePhoto()
+        }
+    }
+
+    // Screen looks are offered when it can turn to the screen (neck) or has Orbit Desk set up
+    private fun canSeeScreens() = settings.screenLookOn &&
+        (usingDesk() || settings.neckOn)
+
+    private fun usingDesk() = settings.deskOn && settings.deskScreen && settings.deskAddress.isNotBlank()
+
+    // Looks at the computer screen: with Orbit Desk if it's set up, otherwise by turning the
+    // head to the screen and taking a sharp photo with its own camera
+    private fun lookAtScreen(webSocket: WebSocket, call: JSONObject) {
+        if (usingDesk()) {
+            lookAtScreenWithDesk(webSocket, call)
+            return
+        }
+        screenProblem()?.let { problem ->
+            answerLook(webSocket, call, "You can't look at the screen right now: $problem. Tell them briefly.", "look_at_screen")
+            return
+        }
+        val askCamera = onScreenPhoto
+        if (askCamera == null) {
+            answerLook(webSocket, call, "Your camera isn't available right now.", "look_at_screen")
+            return
+        }
+        // The head turns to the screen (see Neck) and holds while the photo is taken; the back
+        // camera takes a little longer (switching cameras, focusing)
+        showExpression("looking_screen", if (settings.screenSpotBack) 6500 else 4500)
+        status = "Looking at your screen…"
+        thread(name = "look-screen") {
+            Thread.sleep(1500)  // let the head get there and the camera settle
+            askCamera { photo ->
+                if (webSocket != socket) return@askCamera
+                val camera = if (settings.screenSpotBack) "the camera on the back of your head" else "your camera"
+                if (photo != null) {
+                    showPhoto(webSocket, photo, "This is the photo of their computer screen you just took with $camera.")
+                }
+                answerLook(
+                    webSocket, call,
+                    if (photo != null) "The photo of their screen (taken with $camera, at an angle) is in " +
+                        "the conversation just above. $PHOTO_RULES Small text at an angle is often " +
+                        "unreadable: if you can't read something for certain, say so and ask them to zoom " +
+                        "in or read it out. If the photo doesn't show a screen at all, tell them, and " +
+                        "offer to find their screen again (find_screen)."
+                    else "You couldn't take a photo: your camera isn't available right now. Tell them " +
+                        "you can't see the screen right now. Don't describe anything.",
+                    "look_at_screen"
+                )
+                status = "Listening… (tap to end)"
+            }
+        }
+    }
+
+    // Fetches a picture of the computer screen from Orbit Desk and shows it to Gemini.
+    // The eyes (and head) glance toward the computer while it looks.
+    private fun lookAtScreenWithDesk(webSocket: WebSocket, call: JSONObject) {
+        showExpression(if (settings.deskOnLeft) "looking_screen_left" else "looking_screen_right", 3000)
+        status = "Looking at your screen…"
+        thread(name = "look-screen") {
+            val picture = desk?.screenshot() ?: Result.failure(Exception("Orbit Desk isn't set up"))
+            if (webSocket != socket) return@thread  // the conversation ended meanwhile
+            picture.onSuccess { jpeg ->
+                showPhoto(webSocket, jpeg, "This is a screenshot of their computer screen, just taken.")
+            }
+            val result = picture.fold(
+                onSuccess = { "The screenshot of their screen is in the conversation just above. $PHOTO_RULES" },
+                onFailure = { "You couldn't see the screen: ${it.message}. Tell them briefly. Don't describe anything." }
+            )
+            answerLook(webSocket, call, result, "look_at_screen")
+            status = "Listening… (tap to end)"
+        }
+    }
+
+    // Puts a photo into the conversation, in order, so Gemini has it before it's told the look is
+    // done. (Sent as live video instead, a photo can arrive after Gemini has already started
+    // answering: live video is a separate stream, with no guarantee about what comes first.)
+    // turnComplete=false: it's context for the answer that follows, not a new question.
+    private fun showPhoto(webSocket: WebSocket, jpeg: ByteArray, caption: String) {
+        ConvoLog.photo("$caption (${jpeg.size / 1024} KB)")
+        val data = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+        val turn = JSONObject().put("role", "user").put(
+            "parts", JSONArray()
+                .put(JSONObject().put("text", "($caption)"))
+                .put(JSONObject().put("inlineData", JSONObject().put("mimeType", "image/jpeg").put("data", data)))
+        )
+        webSocket.send(
+            JSONObject().put(
+                "clientContent", JSONObject().put("turns", JSONArray().put(turn)).put("turnComplete", false)
+            ).toString()
+        )
+    }
+
+    private fun answerLook(webSocket: WebSocket, call: JSONObject, result: String, tool: String = "look") {
+        val answer = JSONObject()
+            .put("name", tool)
+            .put("response", JSONObject().put("result", result))
+        if (call.has("id")) answer.put("id", call.getString("id"))
+        webSocket.send(
+            JSONObject().put(
+                "toolResponse", JSONObject().put("functionResponses", JSONArray().put(answer))
+            ).toString()
+        )
+    }
+
+    private fun ended(webSocket: WebSocket, why: String, transient: Boolean = false) {
+        if (webSocket != socket) return
+        socket = null
+        // Refused before it got going: first try without the newer features, then without
+        // web search (Google's examples say search may not combine with other tools)
+        if (!ready && usingNatural && offlineAt < System.currentTimeMillis() - 2000) {
+            naturalAccepted = false
+            continuing = true
+            start()
+            status = "Connecting…"
+            return
+        }
+        if (!ready && usingSearch && offlineAt < System.currentTimeMillis() - 2000) {  // there are always other tools now (voice commands)
+            searchAccepted = false
+            continuing = true
+            start()
+            status = "Connecting without web search…"
+            return
+        }
+        // A hiccup on Google's side or the network: quietly try again (twice at most), carrying
+        // on the same conversation if it had started
+        if (transient && retries < 2) {
+            retries++
+            ready = false
+            speaker.stop()
+            retryPending = true
+            status = "Lost Google for a moment. Trying again…"
+            val wait = if (retries == 1) 1500L else 4000L
+            thread(name = "gemini-retry") {
+                Thread.sleep(wait)
+                if (retryPending && socket == null) {
+                    retryPending = false
+                    continuing = true
+                    start()
+                }
+            }
+            return
+        }
+        retries = 0
+        ready = false
+        resumeHandle = null
+        greeting = null
+        wokenByName = false
+        muteUntil = 0L
+        synchronized(earlySound) { earlySound.clear() }
+        speaker.stop()
+        speaker.endConversation()
+        ConvoLog.end(why)
+        status = "$why  ·  $TAP_HINT"
+    }
+
+    // What went wrong, in plain words (the details go to the log)
+    private fun friendlyReason(code: Int, detail: String): String {
+        val text = detail.lowercase()
+        return when {
+            code == 1000 -> "Bye for now"
+            "quota" in text || "exhausted" in text || "rate" in text || code == 429 ->
+                "I've talked a lot today. Google's free allowance refills soon"
+            "api key" in text || "permission" in text || code == 401 || code == 403 ->
+                "My key isn't working. Check it in settings (press and hold)"
+            "model" in text && ("not found" in text || "not supported" in text) ->
+                "Google's changed something on its side. An Orbit update should fix it"
+            code == 1011 || code == 1013 || code >= 500 -> "Google's having a moment. Try again shortly"
+            "timeout" in text || "timed out" in text -> "Google's taking too long to answer. Try again in a minute"
+            else -> "I lost the connection to Google"
+        }
+    }
+}
+
+// Asks Google whether a key works, without starting a conversation.
+// The answer arrives on a background thread.
+fun testKey(key: String, done: (String) -> Unit) {
+    thread(name = "key-test") {
+        val answer = try {
+            val request = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models")
+                .header("x-goog-api-key", key.trim())
+                .build()
+            OkHttpClient().newCall(request).execute().use { response ->
+                when (response.code) {
+                    200 -> "✓ Key works"
+                    400, 401, 403 -> "✗ Google says this key isn't valid"
+                    else -> "✗ Google answered with error ${response.code}"
+                }
+            }
+        } catch (e: Exception) {
+            "✗ Couldn't reach Google: ${e.message ?: e.javaClass.simpleName}"
+        }
+        done(answer)
+    }
+}
