@@ -52,3 +52,61 @@ class OrbitEar(context: Context) : AutoCloseable {
     fun reset() {
         mel.clear()
         embeddings.clear()
+        sound.fill(0)
+        filled = MEL_CONTEXT
+    }
+
+    private fun step(): Float? {
+        // 1. Mel spectrogram of the newest 110 ms (the model takes raw 16-bit values as floats)
+        val raw = FloatArray(sound.size) { sound[it].toFloat() }
+        val frames = run(melModel, raw, longArrayOf(1, raw.size.toLong()))
+        for (f in 0 until frames.size / MEL_BANDS) {
+            mel.addLast(FloatArray(MEL_BANDS) { frames[f * MEL_BANDS + it] / 10f + 2f })
+        }
+        while (mel.size > MEL_WINDOW) mel.removeFirst()
+        if (mel.size < MEL_WINDOW) return null
+
+        // 2. One speech embedding from the last 76 mel frames
+        val window = FloatArray(MEL_WINDOW * MEL_BANDS)
+        mel.forEachIndexed { i, frame -> frame.copyInto(window, i * MEL_BANDS) }
+        embeddings.addLast(run(embedModel, window, longArrayOf(1, MEL_WINDOW.toLong(), MEL_BANDS.toLong(), 1)))
+        while (embeddings.size > EMBEDDINGS) embeddings.removeFirst()
+        if (embeddings.size < EMBEDDINGS) return null
+
+        // 3. Is that "Orbit"?
+        val features = FloatArray(EMBEDDINGS * EMBEDDING_SIZE)
+        embeddings.forEachIndexed { i, e -> e.copyInto(features, i * EMBEDDING_SIZE) }
+        return run(wakeModel, features, longArrayOf(1, EMBEDDINGS.toLong(), EMBEDDING_SIZE.toLong()))[0]
+    }
+
+    private fun run(session: OrtSession, input: FloatArray, shape: LongArray): FloatArray {
+        val name = session.inputNames.first()
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(input), shape).use { tensor ->
+            session.run(mapOf(name to tensor)).use { result ->
+                val out = (result[0] as OnnxTensor).floatBuffer
+                return FloatArray(out.remaining()).also { out.get(it) }
+            }
+        }
+    }
+
+    private fun load(context: Context, asset: String): OrtSession =
+        env.createSession(context.assets.open(asset).use { it.readBytes() }, options)
+
+    override fun close() {
+        melModel.close()
+        embedModel.close()
+        wakeModel.close()
+        options.close()
+    }
+
+    companion object {
+        const val CHUNK = 1280          // 80 ms of sound at 16 kHz
+        const val MEL_CONTEXT = 480     // 30 ms of the previous chunk, so frames line up
+        const val MEL_BANDS = 32
+        const val MEL_WINDOW = 76       // mel frames per embedding
+        const val EMBEDDINGS = 16       // embeddings the Orbit model looks at (1.28 s)
+        const val EMBEDDING_SIZE = 96
+        // The names this model knows. Other wake words still use the speech recognizer.
+        val NAMES = setOf("orbit", "orby", "orbie", "orbee", "or-bee", "or bee")
+    }
+}
