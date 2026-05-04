@@ -79,3 +79,94 @@ class People(private val context: Context, private val settings: Settings) {
     }
 
     // Gets an upright camera picture and where the face is in it
+    fun look(picture: Bitmap, face: Rect) {
+        val e = embedder ?: return
+        val vector = try {
+            // A bit around the face, so hair and face shape count too
+            val grow = (face.width() * 0.25f).toInt()
+            val box = Rect(
+                (face.left - grow).coerceAtLeast(0), (face.top - grow).coerceAtLeast(0),
+                (face.right + grow).coerceAtMost(picture.width), (face.bottom + grow).coerceAtMost(picture.height)
+            )
+            if (box.width() < 40 || box.height() < 40) return
+            val crop = Bitmap.createBitmap(picture, box.left, box.top, box.width(), box.height())
+            e.embed(BitmapImageBuilder(crop).build()).embeddingResult().embeddings()[0].floatEmbedding()
+        } catch (ex: Exception) {
+            Log.w("Orbit", "Face fingerprint failed", ex)
+            return
+        }
+        val name = meeting
+        if (name != null) {
+            samples.add(vector)
+            if (samples.size >= 5) {
+                save(name, average(samples))
+                meeting = null
+                current = name
+                currentAt = System.currentTimeMillis()
+                onMet?.invoke(name, true)
+            }
+            return
+        }
+        // Who's this? The closest fingerprint, if it's close enough and clearly closer than the rest
+        val scored = known().map { (person, vec) -> person to similarity(vector, vec) }.sortedByDescending { it.second }
+        val best = scored.firstOrNull()
+        val runnerUp = scored.getOrNull(1)?.second ?: 0f
+        current = if (best != null && best.second > 0.82f && best.second - runnerUp > 0.03f) best.first else null
+        currentAt = System.currentTimeMillis()
+    }
+
+    fun names(): List<String> = known().map { it.first }
+
+    fun forget(name: String) {
+        val list = load()
+        val keep = JSONArray()
+        for (i in 0 until list.length()) {
+            if (list.getJSONObject(i).optString("name") != name) keep.put(list.getJSONObject(i))
+        }
+        settings.people = keep.toString()
+        if (current == name) current = null
+    }
+
+    private fun known(): List<Pair<String, FloatArray>> {
+        val list = load()
+        return (0 until list.length()).map { i ->
+            val o = list.getJSONObject(i)
+            val v = o.getJSONArray("vec")
+            o.optString("name") to FloatArray(v.length()) { v.getDouble(it).toFloat() }
+        }
+    }
+
+    private fun load(): JSONArray = try {
+        JSONArray(settings.people.ifBlank { "[]" })
+    } catch (e: Exception) {
+        JSONArray()
+    }
+
+    private fun save(name: String, vector: FloatArray) {
+        forget(name)  // meeting someone again replaces their old fingerprint
+        val list = load()
+        val v = JSONArray()
+        vector.forEach { v.put(it.toDouble()) }
+        list.put(JSONObject().put("name", name).put("vec", v))
+        settings.people = list.toString()
+    }
+
+    private fun average(list: List<FloatArray>): FloatArray {
+        val out = FloatArray(list[0].size)
+        list.forEach { v -> for (i in out.indices) out[i] += v[i] / list.size }
+        return out
+    }
+
+    private fun similarity(a: FloatArray, b: FloatArray): Float {
+        if (a.size != b.size) return 0f
+        var dot = 0f
+        var na = 0f
+        var nb = 0f
+        for (i in a.indices) {
+            dot += a[i] * b[i]
+            na += a[i] * a[i]
+            nb += b[i] * b[i]
+        }
+        return if (na == 0f || nb == 0f) 0f else dot / (sqrt(na) * sqrt(nb))
+    }
+}
