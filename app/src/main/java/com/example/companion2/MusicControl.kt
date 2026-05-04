@@ -249,3 +249,248 @@ class MusicControl(private val context: Context, private val settings: Settings)
             phonePlaying = false
         }
         cancelSleepTimer()
+    }
+
+    private fun key(code: Int) {
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+    }
+
+    // 👍: "like" the song, if the music app offers a like/heart/save button
+    private fun like(): String {
+        val c = controller ?: return "No music app to like it in"
+        val action = c.playbackState?.customActions?.firstOrNull { a ->
+            val words = (a.action + " " + a.name).lowercase()
+            listOf("like", "heart", "thumb", "favo", "save", "add").any { it in words } && "dislike" !in words
+        } ?: return "The music app doesn't let Orbit like songs (but I'll remember you like it)"
+        c.transportControls.sendCustomAction(action, null)
+        return "Liked it in ${appName.ifBlank { "the music app" }}"
+    }
+
+    // "Play some jazz": plays music matching the search. Returns what happened, for Gemini to say.
+    fun play(query: String): String {
+        makeAudible()
+        if (onComputer() || (settings.musicWhere == "computer" && spotify.connected)) return spotify.play(query)
+        val wanted = MUSIC_APPS.firstOrNull { it.first == settings.musicApp }?.third
+        // An app that's already open can be asked directly (Orbit stays on screen)
+        val open = try {
+            if (hasAccess()) sessions.getActiveSessions(listener) else emptyList()
+        } catch (e: SecurityException) {
+            emptyList()
+        }.firstOrNull { wanted == null || it.packageName == wanted }
+        if (open != null && query.isNotBlank()) {
+            open.transportControls.playFromSearch(query, Bundle())
+            return "Asked ${label(open.packageName)} to play \"$query\""
+        }
+        // Otherwise open the music app with the search; it comes to the front for a moment
+        val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+            .putExtra(SearchManager.QUERY, query)
+            .putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        // Pick one app ourselves (the chosen one, else the first linked app that takes requests),
+        // so Android never pops up "open with…"
+        val target = wanted ?: MUSIC_APPS.mapNotNull { it.third }.firstOrNull { pkg ->
+            isInstalled(pkg) && Intent(intent).setPackage(pkg).resolveActivity(context.packageManager) != null
+        }
+        if (target != null) intent.setPackage(target)
+        if (target == null || intent.resolveActivity(context.packageManager) == null) {
+            // No music app: the radio can still play something like it
+            return orbit.playRadio(query) + ". (No music app is set up, so it's the radio: it can't pick specific songs.)"
+        }
+        orbit.stop()
+        if (settings.pinned) return "Orbit is locked on screen, so it can't open the music app. Open it once first."
+        return try {
+            context.startActivity(intent)
+            // ...then come back to the eyes (Android allows this when "Display over other apps" is on)
+            handler.postDelayed({
+                try {
+                    context.startActivity(
+                        Intent(context, MainActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    )
+                } catch (_: Exception) {
+                }
+            }, 4000)
+            "Opening the music app to play \"$query\""
+        } catch (e: Exception) {
+            "Couldn't open the music app: ${e.message}"
+        }
+    }
+
+    // What's on, in words (for Gemini)
+    // Internet radio ("play some jazz") and soundscapes ("play rain"), straight from Orbit
+    fun playRadio(what: String): String {
+        makeAudible()
+        return orbit.playRadio(what)
+    }
+
+    fun playSounds(kind: String): String {
+        makeAudible()
+        return orbit.playSoundscape(kind)
+    }
+
+    fun describe(): String = when {
+        ownAudio() && orbit.playing -> "Playing ${if (orbit.kind == "radio") "internet radio" else "Orbit's soundscape"}: ${orbit.title}"
+        ownAudio() -> "Paused: ${orbit.title}"
+        spotify.playing -> "Playing on the computer (Spotify): \"${spotify.title}\" by ${spotify.artist}"
+        phonePlaying && title.isNotBlank() -> "Playing on the phone ($appName): \"$title\" by $artist"
+        title.isNotBlank() -> "Paused: \"$title\" by $artist ($appName)"
+        else -> "Nothing is playing"
+    }
+
+    // ---- Quieter while you talk ----
+
+    fun duck() {
+        if (!settings.musicDuck) return
+        orbit.duck(true)
+        if (volumeBeforeDuck >= 0) return
+        if (spotify.playing) spotify.duck()
+        if (!phonePlaying) return
+        // (if it was still coming back up from the last time, remember where it was heading)
+        val now = if (rampTo >= 0) rampTo else audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+        rampTo = -1
+        volumeBeforeDuck = now
+        duckedTo = maxOf(1, (now * 0.12f).toInt())  // way down, so you can hear each other
+        audio.setStreamVolume(AudioManager.STREAM_MUSIC, duckedTo, 0)
+    }
+
+    fun unduck() {
+        orbit.duck(false)
+        spotify.unduck()
+        if (volumeBeforeDuck < 0) return
+        // Back up a step at a time over about a second (not a sudden blast), and only if nobody
+        // changed the volume meanwhile
+        val from = duckedTo
+        val to = volumeBeforeDuck
+        volumeBeforeDuck = -1
+        if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != from) return
+        val steps = (to - from).coerceAtLeast(1)
+        rampTo = to
+        for (i in 1..steps) {
+            handler.postDelayed({
+                val expected = from + i - 1
+                if (rampTo == to && volumeBeforeDuck < 0 && audio.getStreamVolume(AudioManager.STREAM_MUSIC) == expected) {
+                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, minOf(to, from + i), 0)
+                    if (i == steps) rampTo = -1
+                } else if (rampTo == to) {
+                    rampTo = -1  // someone changed the volume: leave it alone
+                }
+            }, i * 1000L / steps)
+        }
+    }
+
+    // Starting music with the phone's media volume at zero would be silent: bring it up to 40 %
+    fun makeAudible() {
+        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val usual = if (volumeBeforeDuck >= 0) volumeBeforeDuck else audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+        if (usual > 0) return
+        val loud = maxOf(1, (max * 0.4f).toInt())
+        if (volumeBeforeDuck >= 0) volumeBeforeDuck = loud else audio.setStreamVolume(AudioManager.STREAM_MUSIC, loud, 0)
+    }
+
+    // ---- Sleep timer ----
+
+    fun sleepTimer(minutes: Double): String {
+        if (minutes <= 0) {
+            cancelSleepTimer()
+            return "Sleep timer off"
+        }
+        stopAt = System.currentTimeMillis() + (minutes * 60_000).toLong()
+        return "The music will fade out and stop in ${minutes.toInt()} minutes"
+    }
+
+    private fun cancelSleepTimer() {
+        orbit.fade(1f)
+        if (volumeBeforeFade >= 0) audio.setStreamVolume(AudioManager.STREAM_MUSIC, volumeBeforeFade, 0)
+        volumeBeforeFade = -1
+        stopAt = 0L
+    }
+
+    // How bright the eyes should be as the sleep timer runs out: 1, dimming to 0.4 over the
+    // last 5 minutes
+    fun sleepDim(now: Long): Float {
+        if (stopAt == 0L) return 1f
+        val left = (stopAt - now).coerceAtLeast(0L)
+        return 0.4f + 0.6f * (left / 300_000f).coerceIn(0f, 1f)
+    }
+
+    // Called every second: fades the music over the last 30 seconds, then stops it
+    fun tick(now: Long) {
+        if (stopAt == 0L) return
+        val left = stopAt - now
+        if (left <= 0) {
+            pauseNow()  // also puts the volume back
+            return
+        }
+        if (left < 30_000 && orbit.playing) orbit.fade(left / 30_000f)
+        if (left < 30_000 && phonePlaying) {
+            if (volumeBeforeFade < 0) volumeBeforeFade = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, (volumeBeforeFade * left / 30_000f).toInt(), 0)
+        }
+    }
+
+    // ---- Memory ----
+
+    // A few lines about what they listen to, for the conversation
+    fun memorySummary(): String {
+        if (!settings.musicMemory) return ""
+        val plays = settings.musicLog.lines().mapNotNull { line ->
+            val p = line.split("|")
+            if (p.size >= 5) p else null
+        }
+        if (plays.size < 5) return ""
+        fun top(list: List<List<String>>) = list.filter { it[4].isNotBlank() }
+            .groupingBy { it[4] }.eachCount().entries.sortedByDescending { it.value }.take(3).map { it.key }
+        val parts = mutableListOf("Music they play most: ${top(plays).joinToString()}.")
+        top(plays.filter { it[2] == "1" }).takeIf { it.isNotEmpty() }?.let {
+            parts += "While focusing they often play ${it.joinToString()}."
+        }
+        top(plays.filter { (it[1].toIntOrNull() ?: 12) < 12 }).firstOrNull()?.let { parts += "In the mornings: $it." }
+        top(plays.filter { (it[1].toIntOrNull() ?: 0) >= 18 }).firstOrNull()?.let { parts += "In the evenings: $it." }
+        return parts.joinToString(" ")
+    }
+
+    // What they usually play while focusing, if anything
+    fun focusFavourite(): String? {
+        val plays = settings.musicLog.lines().map { it.split("|") }.filter { it.size >= 5 && it[2] == "1" && it[4].isNotBlank() }
+        return plays.groupingBy { it[4] }.eachCount().maxByOrNull { it.value }?.key
+    }
+
+    // Is this one of their most-played artists? (for a happy look now and then)
+    fun isFavourite(artist: String): Boolean {
+        if (artist.isBlank() || artist == "radio" || artist == "Orbit sounds") return false
+        val counts = settings.musicLog.lines().map { it.split("|") }.filter { it.size >= 5 }.groupingBy { it[4] }.eachCount()
+        return counts.entries.sortedByDescending { it.value }.take(3).any { it.key == artist && it.value >= 3 }
+    }
+
+    fun forget() {
+        settings.musicLog = ""
+    }
+}
+
+// The album art's main colour: the most common strong colour, at full brightness.
+// Null if the art is mostly grey (black-and-white covers keep the eyes' own colours).
+fun mainColor(art: Bitmap): Int? {
+    val small = art.scale(16, 16)
+    val bins = FloatArray(12)
+    val sums = Array(12) { FloatArray(3) }
+    val hsv = FloatArray(3)
+    for (y in 0 until 16) for (x in 0 until 16) {
+        val p = small[x, y]
+        Color.colorToHSV(p, hsv)
+        val weight = hsv[1] * hsv[2]  // colourful and bright counts most
+        if (weight < 0.15f) continue
+        val bin = ((hsv[0] / 30f).toInt()).coerceIn(0, 11)
+        bins[bin] += weight
+        sums[bin][0] += Color.red(p) * weight
+        sums[bin][1] += Color.green(p) * weight
+        sums[bin][2] += Color.blue(p) * weight
+    }
+    val best = bins.indices.maxByOrNull { bins[it] } ?: return null
+    if (bins[best] < 8f) return null
+    val w = bins[best]
+    Color.colorToHSV(Color.rgb((sums[best][0] / w).toInt(), (sums[best][1] / w).toInt(), (sums[best][2] / w).toInt()), hsv)
+    hsv[1] = (hsv[1] * 1.15f).coerceAtMost(1f)
+    hsv[2] = 1f
+    return Color.HSVToColor(hsv)
+}
