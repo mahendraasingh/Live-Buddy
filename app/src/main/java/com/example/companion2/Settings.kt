@@ -263,3 +263,363 @@ class Settings(context: Context) {
     // Orbit plays your music (Music tab)
     var musicApp by text("musicApp", "")              // "spotify", "youtube", or "" for whichever is around
     var musicWhere by text("musicWhere", "phone")     // where "play…" plays: "phone" or "computer" (Spotify)
+    var musicColors by switch("musicColors", true)    // the eyes take on the album art's colours
+    var musicTitle by switch("musicTitle", true)      // the song's name fades in when it changes
+    var musicDuck by switch("musicDuck", true)        // music goes quieter while you talk to Orbit
+    var musicGestures by switch("musicGestures", true)  // swipe to skip, palm to pause, 👍 to like
+    var musicDance by switch("musicDance", true)      // sways to the beat (with the neck)
+    var musicReact by switch("musicReact", true)      // now and then reacts to a song it likes
+    var musicMemory by switch("musicMemory", true)    // remembers what you play, and when
+    var musicLog by text("musicLog", "")              // "date|hour|focusing|title|artist" lines, newest last
+    // Spotify on your computer (optional; your own free Spotify developer key)
+    var spotifyClientId by text("spotifyClientId", "")
+    var spotifyVerifier by text("spotifyVerifier", "")  // for the sign-in in progress
+    var spotifyRefresh by text("spotifyRefresh", "")    // stays signed in
+    var spotifyAccess by text("spotifyAccess", "")
+    var spotifyExpires by text("spotifyExpires", "")    // ms, as text
+    var naturalTalk by switch("naturalTalk", true)    // newer, more natural conversation features
+    var focusUntil by text("focusUntil", "")          // focus session end (ms since 1970), blank = none
+    // The conversation diary: one short line per conversation worth remembering ("date time: what
+    // you talked about"), written by Gemini when a conversation ends. Newest last, up to 300.
+    // Messages for people ("tell Sarah dinner's ready"): "createdMs|to|from|message" lines, kept
+    // until delivered (or 14 days). Receipts tell the sender later: "from|to|deliveredMs|message".
+    var messages by text("messages", "")
+    var receipts by text("receipts", "")
+    var voiceFlip by switch("voiceFlip", false)       // voice direction: swap left and right
+    var diaryOn by switch("diaryOn", true)
+    var diary by text("diary", "")
+    var moments by text("moments", "")                // dated little moments, for "what did we do this week?"
+    var birthday by text("birthday", "")              // "MM-dd"
+    var lastBirthdayWish by text("lastBirthdayWish", "")
+
+    fun focusing() = (focusUntil.toLongOrNull() ?: 0L) > System.currentTimeMillis()
+
+    // Today's occasion for the eyes: "birthday", "newyear", "christmas", "halloween",
+    // "valentine", or null on an ordinary day
+    fun occasion(): String? {
+        val today = LocalDate.now()
+        val md = String.format(java.util.Locale.US, "%02d-%02d", today.monthValue, today.dayOfMonth)
+        return when {
+            birthday == md -> "birthday"
+            md == "12-31" || md == "01-01" -> "newyear"
+            md == "12-24" || md == "12-25" || md == "12-26" -> "christmas"
+            md == "10-31" -> "halloween"
+            md == "02-14" -> "valentine"
+            else -> null
+        }
+    }
+
+    // ---- Messages for people ----
+
+    data class Message(val at: Long, val to: String, val from: String, val text: String)
+
+    fun messageList(): List<Message> {
+        val oldest = System.currentTimeMillis() - 14L * 24 * 3600 * 1000
+        return messages.lines().mapNotNull { line ->
+            val p = line.split('|', limit = 4)
+            if (p.size < 4) null else Message(p[0].toLongOrNull() ?: 0L, p[1], p[2], p[3])
+        }.filter { it.at > oldest }
+    }
+
+    fun addMessage(to: String, from: String, text: String) {
+        val clean = { s: String -> s.replace("|", "/").replace("\n", " ").trim() }
+        val line = "${System.currentTimeMillis()}|${clean(to)}|${clean(from)}|${clean(text)}"
+        messages = (messageList().map { "${it.at}|${it.to}|${it.from}|${it.text}" } + line).takeLast(50).joinToString("\n")
+    }
+
+    // Is this message for `name`? ("Sarah" matches "sarah" and "Sarah Jones")
+    private fun isFor(to: String, name: String): Boolean {
+        val a = to.trim().lowercase()
+        val b = name.trim().lowercase()
+        return a.isNotEmpty() && b.isNotEmpty() && (a == b || a.substringBefore(' ') == b.substringBefore(' '))
+    }
+
+    fun messagesFor(name: String) = messageList().filter { isFor(it.to, name) }
+
+    // Hands over `name`'s messages: removes them and leaves a receipt for each sender
+    fun takeMessages(name: String): List<Message> {
+        val all = messageList()
+        val mine = all.filter { isFor(it.to, name) }
+        if (mine.isEmpty()) return mine
+        messages = (all - mine.toSet()).joinToString("\n") { "${it.at}|${it.to}|${it.from}|${it.text}" }
+        val now = System.currentTimeMillis()
+        receipts = (receipts.lines().filter { it.isNotBlank() } +
+            mine.map { "${it.from.replace("|", "/")}|${it.to}|$now|${it.text}" }).takeLast(30).joinToString("\n")
+        return mine
+    }
+
+    // Receipts for messages `name` left (and removes them, as they're about to be passed on)
+    fun takeReceipts(name: String): List<Message> {
+        val lines = receipts.lines().filter { it.isNotBlank() }
+        val parsed = lines.mapNotNull { line ->
+            val p = line.split('|', limit = 4)
+            if (p.size < 4) null else line to Message(p[2].toLongOrNull() ?: 0L, p[1], p[0], p[3])
+        }
+        val mine = parsed.filter { isFor(it.second.from, name) }
+        if (mine.isEmpty()) return emptyList()
+        receipts = (lines - mine.map { it.first }.toSet()).joinToString("\n")
+        return mine.map { it.second }
+    }
+
+    fun diaryList() = diary.lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+    fun addDiary(entry: String) {
+        val stamp = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+        diary = (diaryList() + "$stamp: ${entry.trim().replace("\n", " ")}").takeLast(300).joinToString("\n")
+    }
+
+    fun momentList() = moments.lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+    // Adds a dated moment, keeping the newest 120
+    fun addMoment(note: String) {
+        val line = "${LocalDate.now()}: ${note.trim().replace("\n", " ")}"
+        moments = (momentList() + line).takeLast(120).joinToString("\n")
+    }
+
+    // How the eyes look (Eyes tab)
+    var holographic by switch("holographic", true)    // holographic or classic style
+    var eyeSize by number("eyeSize", 1f)              // 1 = normal
+    var ringThickness by number("ringThickness", 1f)  // 1 = normal
+    var fringes by switch("fringes", true)            // cyan/magenta color offsets
+    var fringeSize by number("fringeSize", 1f)        // how far they spread from the ring
+    var fringeSpeed by number("fringeSpeed", 1f)      // how fast they drift
+    var trail by switch("trail", true)                // ghosts left behind when moving
+    var trailLength by number("trailLength", 6f)      // frames of trail
+    var glow by number("glow", 1f)                    // soft halo strength (0 = off)
+    var sheen by number("sheen", 1f)                  // rainbow tint strength (0 = off)
+    var edges by switch("edges", true)                // bright inner and outer edge lines
+    var glint by switch("glint", true)                // small light gliding around the rim
+    var scanLines by switch("scanLines", true)        // fine CRT-style lines across the eyes
+    var scanCount by number("scanCount", 360f)        // how many lines from top to bottom of the screen
+    var scanThickness by number("scanThickness", 0.35f)  // how much of each stripe is dark (0..1)
+
+    fun memoryNotes() = memory.lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+    // Adds a dated note, keeping only the newest MAX_MEMORY_NOTES
+    fun addMemory(note: String) {
+        val line = "${LocalDate.now()}: ${note.trim()}"
+        memory = (memoryNotes() + line).takeLast(MAX_MEMORY_NOTES).joinToString("\n")
+    }
+
+    fun removeMemory(note: String) {
+        memory = memoryNotes().filter { it != note }.joinToString("\n")
+    }
+
+    private data class Reminder(val at: Long, val setAt: Long, val what: String)
+
+    private fun reminderRecords(): List<Reminder> = reminders.lines().mapNotNull { line ->
+        val parts = line.split('|', limit = 3)
+        val at = parts[0].toLongOrNull() ?: return@mapNotNull null
+        val setAt = parts.getOrNull(1)?.toLongOrNull()
+        if (parts.size == 3 && setAt != null) Reminder(at, setAt, parts[2])
+        else Reminder(at, at, line.substringAfter('|'))  // saved before "set at" was kept
+    }.sortedBy { it.at }
+
+    private fun saveReminders(list: List<Reminder>) {
+        reminders = list.sortedBy { it.at }.joinToString("\n") { "${it.at}|${it.setAt}|${it.what}" }
+    }
+
+    // Pending reminders, soonest first: (when it's due, in ms since 1970) to (what)
+    fun reminderList(): List<Pair<Long, String>> = reminderRecords().map { it.at to it.what }
+
+    fun addReminder(at: Long, what: String) {
+        val clean = what.replace("\n", " ").replace("|", "/").trim().ifBlank { "Timer" }
+        saveReminders(reminderRecords() + Reminder(at, System.currentTimeMillis(), clean))
+    }
+
+    fun removeReminder(reminder: Pair<Long, String>) {
+        saveReminders(reminderRecords().filterNot { it.at == reminder.first && it.what == reminder.second })
+    }
+
+    // For the countdown ring: how much time is left (1 = just set, 0 = due now) on the soonest
+    // reminder due within the hour, or null if there isn't one
+    fun timeLeftOnSoonest(now: Long): Float? = soonestReminder(now)?.first
+
+    // The same, with what it's for: (time left 0..1) to (what)
+    fun soonestReminder(now: Long): Pair<Float, String>? {
+        val next = reminderRecords().firstOrNull { it.at > now && it.at - now <= 3_600_000L } ?: return null
+        val total = (next.at - next.setAt).coerceAtLeast(1L)
+        return ((next.at - now).toFloat() / total).coerceIn(0f, 1f) to next.what
+    }
+
+    // How many days since you first met (null if not met yet)
+    fun daysKnown(): Long? = firstMet.takeIf { it.isNotBlank() }?.let {
+        try {
+            java.time.temporal.ChronoUnit.DAYS.between(LocalDate.parse(it), LocalDate.now())
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun journalNotes() = journal.lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+    // Adds a dated journal entry, keeping the newest 30
+    fun addJournal(entry: String) {
+        val line = "${LocalDate.now()}: ${entry.trim().replace("\n", " ")}"
+        journal = (journalNotes() + line).takeLast(30).joinToString("\n")
+    }
+
+    // The eye look as a short text code, to share with other Orbit owners
+    fun eyeLookCode(): String = "ORBIT-EYES:" + org.json.JSONObject()
+        .put("holo", holographic).put("size", eyeSize).put("ring", ringThickness)
+        .put("fringes", fringes).put("fringeSize", fringeSize).put("fringeSpeed", fringeSpeed)
+        .put("trail", trail).put("trailLength", trailLength).put("glow", glow).put("sheen", sheen)
+        .put("edges", edges).put("glint", glint).put("scan", scanLines)
+        .put("scanCount", scanCount).put("scanThickness", scanThickness)
+        .toString()
+
+    // Applies a shared eye look; false if the text isn't one
+    fun applyEyeLookCode(code: String): Boolean {
+        val json = try {
+            org.json.JSONObject(code.trim().removePrefix("ORBIT-EYES:"))
+        } catch (e: Exception) {
+            return false
+        }
+        fun num(key: String, now: Float, range: ClosedFloatingPointRange<Float>) =
+            json.optDouble(key, now.toDouble()).toFloat().coerceIn(range)
+        holographic = json.optBoolean("holo", holographic)
+        eyeSize = num("size", eyeSize, 0.6f..1.3f)
+        ringThickness = num("ring", ringThickness, 0.4f..2f)
+        fringes = json.optBoolean("fringes", fringes)
+        fringeSize = num("fringeSize", fringeSize, 0.2f..3f)
+        fringeSpeed = num("fringeSpeed", fringeSpeed, 0f..3f)
+        trail = json.optBoolean("trail", trail)
+        trailLength = num("trailLength", trailLength, 2f..15f)
+        glow = num("glow", glow, 0f..3f)
+        sheen = num("sheen", sheen, 0f..1.6f)
+        edges = json.optBoolean("edges", edges)
+        glint = json.optBoolean("glint", glint)
+        scanLines = json.optBoolean("scan", scanLines)
+        scanCount = num("scanCount", scanCount, 30f..400f)
+        scanThickness = num("scanThickness", scanThickness, 0.05f..0.9f)
+        return true
+    }
+
+    // Puts every eye-look setting back to how it started
+    // Ready-made looks for the eyes (Eyes page). Each starts from the default and changes a few things.
+    fun applyEyePreset(name: String) {
+        resetEyeLook()
+        when (name) {
+            "Classic" -> {
+                holographic = false
+                scanLines = false
+            }
+            "Neon" -> {
+                glow = 2.2f
+                fringeSize = 1.8f
+                sheen = 0.4f
+                scanLines = false
+                trailLength = 9f
+            }
+            "Minimal" -> {
+                holographic = false
+                ringThickness = 0.6f
+                glow = 0f
+                scanLines = false
+            }
+            "Retro" -> {
+                scanCount = 120f
+                scanThickness = 0.55f
+                fringeSize = 1.4f
+                sheen = 0.6f
+            }
+        }
+    }
+
+    // Privacy at a glance (Privacy page): sets several switches together
+    fun applyPrivacyPreset(name: String) {
+        when (name) {
+            "Private" -> {
+                vision = false; noticeThings = false; greet = false; peopleOn = false; calendarOn = false
+                musicMemory = false
+            }
+            "Balanced" -> {
+                vision = true; noticeThings = false; greet = true; peopleOn = false; musicMemory = true
+            }
+            "Social" -> {
+                vision = true; noticeThings = true; greet = true; peopleOn = true; musicMemory = true
+            }
+        }
+    }
+
+    // Which privacy choice the switches match now, or "" if they've been fine-tuned
+    fun privacyPreset(): String = when {
+        !vision && !noticeThings && !greet && !peopleOn && !calendarOn && !musicMemory -> "Private"
+        vision && !noticeThings && greet && !peopleOn && musicMemory -> "Balanced"
+        vision && noticeThings && greet && peopleOn && musicMemory -> "Social"
+        else -> ""
+    }
+
+    fun resetEyeLook() {
+        holographic = true
+        eyeSize = 1f
+        ringThickness = 1f
+        fringes = true
+        fringeSize = 1f
+        fringeSpeed = 1f
+        trail = true
+        trailLength = 6f
+        glow = 1f
+        sheen = 1f
+        edges = true
+        glint = true
+        scanLines = true
+        scanCount = 360f
+        scanThickness = 0.35f
+    }
+
+    private fun text(key: String, default: String) = object : ReadWriteProperty<Any?, String> {
+        val state = mutableStateOf(prefs.getString(key, default) ?: default)
+        override fun getValue(thisRef: Any?, property: KProperty<*>) = state.value
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: String) {
+            state.value = value
+            prefs.edit { putString(key, value) }
+        }
+    }
+
+    // A secret: kept sealed (see SecretBox), in memory only while the app runs. An older plain copy
+    // is sealed and removed the first time it's read. If the Keystore isn't working on this phone,
+    // it's kept the old way rather than lost.
+    private fun secret(key: String) = object : ReadWriteProperty<Any?, String> {
+        val sealedKey = "${key}Sealed"
+        val state = mutableStateOf(loadSecret(key, sealedKey))
+        override fun getValue(thisRef: Any?, property: KProperty<*>) = state.value
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: String) {
+            state.value = value
+            val sealed = if (value.isEmpty()) "" else SecretBox.seal(value)
+            if (sealed != null) {
+                prefs.edit { putString(sealedKey, sealed); remove(key) }
+            } else {
+                prefs.edit { putString(key, value); remove(sealedKey) }
+            }
+        }
+    }
+
+    private fun loadSecret(key: String, sealedKey: String): String {
+        val sealed = prefs.getString(sealedKey, "").orEmpty()
+        if (sealed.isNotEmpty()) return SecretBox.open(sealed).orEmpty()  // can't open: ask for it again
+        val plain = prefs.getString(key, "").orEmpty()
+        if (plain.isNotEmpty()) {
+            SecretBox.seal(plain)?.let { prefs.edit { putString(sealedKey, it); remove(key) } }
+        }
+        return plain
+    }
+
+    private fun number(key: String, default: Float) = object : ReadWriteProperty<Any?, Float> {
+        val state = mutableFloatStateOf(prefs.getFloat(key, default))
+        override fun getValue(thisRef: Any?, property: KProperty<*>) = state.floatValue
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: Float) {
+            state.floatValue = value
+            prefs.edit { putFloat(key, value) }
+        }
+    }
+
+    private fun switch(key: String, default: Boolean) = object : ReadWriteProperty<Any?, Boolean> {
+        val state = mutableStateOf(prefs.getBoolean(key, default))
+        override fun getValue(thisRef: Any?, property: KProperty<*>) = state.value
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: Boolean) {
+            state.value = value
+            prefs.edit { putBoolean(key, value) }
+        }
+    }
+}
