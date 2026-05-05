@@ -571,3 +571,525 @@ fun MusicPage(settings: Settings, player: MusicControl) {
         SwitchSetting(
             "React to songs",
             "A happy look when a favourite comes on; rarely, a word about it mid-conversation.",
+            settings.musicReact
+        ) { settings.musicReact = it }
+        SwitchSetting(
+            "Remember what I play",
+            "Kept on the phone, so it knows what you like and what you focus to.",
+            settings.musicMemory
+        ) { settings.musicMemory = it }
+        if (settings.musicLog.isNotBlank()) TextButton(onClick = { player.forget() }) { Text("Forget what I've played") }
+    }
+}
+
+// ---- Privacy: what it sees and remembers ----
+
+@Composable
+fun PrivacyPage(settings: Settings, people: People, calendar: DayCalendar) {
+    val name = settings.companionName.ifBlank { "Orbit" }
+    val askCalendar = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        settings.calendarOn = ok
+    }
+    var confirmWipe by remember { mutableStateOf(false) }
+
+    val chosen = settings.privacyPreset()
+    SettingTitle("How much $name notices", "One choice sets the details below. Fine-tune them any time.")
+    ChoiceRow {
+        listOf("Private", "Balanced", "Social").forEach { preset ->
+            Choice(preset, chosen == preset) {
+                settings.applyPrivacyPreset(preset)
+                if (settings.peopleOn) people.prepare()
+            }
+        }
+    }
+    Text(
+        when (chosen) {
+            "Private" -> "Never takes photos, doesn't greet you, doesn't learn faces. Talking still works when you tap."
+            "Balanced" -> "Looks only when you ask, says hello when you arrive, remembers what you tell it."
+            "Social" -> "Also glances at you once a day when you arrive, and learns who's who in your home."
+            else -> "Custom: you've fine-tuned the details."
+        },
+        color = Muted, fontSize = 14.sp
+    )
+    Text(
+        "Always: face tracking happens on the phone and camera images never leave it. Your voice goes " +
+            "to Google's Gemini only during a conversation. Say \"privacy mode\" to switch the camera " +
+            "and microphone fully off.",
+        color = Muted, fontSize = 14.sp
+    )
+
+    SwitchSetting(
+        "Remember things about me",
+        "Short notes about you, kept on the phone and sent to Gemini at the start of each conversation.",
+        settings.memoryOn
+    ) { settings.memoryOn = it }
+    if (settings.memoryOn) {
+        SwitchSetting(
+            "Remember our conversations",
+            "After each conversation, a one-line diary entry about what you talked about (written by Gemini " +
+                "from the conversation's text, kept on the phone), so it can pick up where you left off.",
+            settings.diaryOn
+        ) { settings.diaryOn = it }
+    }
+    MoreOptions("See what $name remembers") {
+        SettingTitle("Your name", "")
+        OutlinedTextField(
+            value = settings.userName,
+            onValueChange = { settings.userName = it },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        SettingTitle("Notes", "One per line. Edit or delete anything.")
+        OutlinedTextField(
+            value = settings.memory,
+            onValueChange = { settings.memory = it },
+            minLines = 6,
+            modifier = Modifier.fillMaxWidth()
+        )
+        val week = settings.momentList().takeLast(12)
+        if (week.isNotEmpty()) {
+            SettingTitle("Recent moments", "For \"what did we do this week?\".")
+            week.forEach { Text(it, color = Ink, fontSize = 14.sp) }
+            TextButton(onClick = { settings.moments = "" }) { Text("Clear moments") }
+        }
+        val waiting = settings.messageList()
+        if (waiting.isNotEmpty()) {
+            SettingTitle("Messages waiting", "Passed on when $name sees them (if it knows their face) or they ask.")
+            waiting.forEach { Text("For ${it.to}, from ${it.from}: ${it.text}", color = Ink, fontSize = 14.sp) }
+            TextButton(onClick = { settings.messages = "" }) { Text("Delete these messages") }
+        }
+        if (settings.diary.isNotBlank()) {
+            SettingTitle("Conversation diary", "One line per conversation, newest last. Edit or delete anything.")
+            OutlinedTextField(
+                value = settings.diary,
+                onValueChange = { settings.diary = it },
+                minLines = 4,
+                maxLines = 12,
+                modifier = Modifier.fillMaxWidth()
+            )
+            TextButton(onClick = { settings.diary = "" }) { Text("Clear the diary") }
+        }
+        SettingTitle("Your birthday", "Month-day, e.g. 07-21. Or just tell it.")
+        OutlinedTextField(
+            value = settings.birthday,
+            onValueChange = { settings.birthday = it.filter { c -> c.isDigit() || c == '-' }.take(5) },
+            singleLine = true,
+            placeholder = { Text("MM-DD") },
+            modifier = Modifier.width(200.dp)
+        )
+        Button(onClick = {
+            if (confirmWipe) {
+                settings.memory = ""
+                settings.userName = ""
+                settings.moments = ""
+                settings.diary = ""
+            }
+            confirmWipe = !confirmWipe
+        }) { Text(if (confirmWipe) "Tap again to forget everything" else "Forget everything") }
+    }
+
+    MoreOptions("Recent conversations, in detail") {
+        val context = LocalContext.current
+        var shown by remember { mutableStateOf(ConvoLog.recent()) }
+        var copiedAt by remember { mutableLongStateOf(0L) }
+        SwitchSetting(
+            "Keep a detailed log",
+            "The last ${ConvoLog.KEEP} conversations: why each one started, what it heard and said, and " +
+                "what it did (tools, photos). Kept on this phone only. If $name does something odd, " +
+                "this shows why.",
+            settings.convoLogOn
+        ) {
+            settings.convoLogOn = it
+            ConvoLog.enabled = it
+            if (!it) {
+                ConvoLog.clear()
+                shown = emptyList()
+            }
+        }
+        if (settings.convoLogOn && shown.isEmpty()) {
+            Text("Nothing yet. Talk to $name and it shows up here.", color = Muted, fontSize = 14.sp)
+        }
+        shown.forEach { convo ->
+            Text(
+                ConvoLog.asText(convo), color = Ink, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+            TextButton(onClick = {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Orbit conversation", ConvoLog.asText(convo)))
+                copiedAt = convo.startedAt
+            }) { Text(if (copiedAt == convo.startedAt) "Copied" else "Copy this conversation") }
+        }
+        if (shown.isNotEmpty()) {
+            TextButton(onClick = {
+                ConvoLog.clear()
+                shown = emptyList()
+            }) { Text("Clear the log") }
+        }
+    }
+
+    MoreOptions("Fine-tune") {
+        SwitchSetting(
+            "Let it see when I ask",
+            "\"What am I holding?\": it takes one photo and sends it to Gemini. Never on its own.",
+            settings.vision
+        ) { settings.vision = it }
+        if (settings.vision && settings.greet) {
+            SwitchSetting(
+                "Notice things when I arrive",
+                "Once a day, as it says hello, one photo so it can mention something (a new haircut).",
+                settings.noticeThings
+            ) { settings.noticeThings = it }
+        }
+        KnowWhosWho(settings, people)
+        SwitchSetting(
+            "My calendar",
+            "Reads today's events from this phone's calendar, so it knows your day and gives a " +
+                "heads-up ring 10 minutes before each event.",
+            settings.calendarOn
+        ) { on ->
+            if (!on) settings.calendarOn = false
+            else if (calendar.allowed()) settings.calendarOn = true
+            else askCalendar.launch(android.Manifest.permission.READ_CALENDAR)
+        }
+    }
+}
+
+@Composable
+private fun KnowWhosWho(settings: Settings, people: People) {
+    val name = settings.companionName.ifBlank { "Orbit" }
+    var peopleStatus by remember { mutableStateOf(people.status) }
+    var meetingNow by remember { mutableStateOf(false) }
+    var newPerson by remember { mutableStateOf("") }
+    var knownPeople by remember { mutableStateOf(people.names()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            peopleStatus = if (people.meeting != null) "Look at the camera for a moment…" else people.status
+            if (meetingNow && people.meeting == null) {
+                meetingNow = false
+                knownPeople = people.names()
+            }
+            delay(300)
+        }
+    }
+    SwitchSetting(
+        "Know who's who",
+        "$name learns the faces in your home (\"Orby, this is Sarah\") and greets each by name. It keeps " +
+            "a face \"fingerprint\" (numbers, not a photo) on the phone. Not a security system.",
+        settings.peopleOn
+    ) { on ->
+        settings.peopleOn = on
+        if (on) people.prepare()
+    }
+    if (settings.peopleOn) {
+        Text(peopleStatus, color = Accent, fontSize = 14.sp)
+        knownPeople.forEach { person ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(person, color = Ink, modifier = Modifier.weight(1f))
+                TextButton(onClick = {
+                    people.forget(person)
+                    knownPeople = people.names()
+                }) { Text("Forget") }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = newPerson,
+                onValueChange = { newPerson = it },
+                singleLine = true,
+                placeholder = { Text("Name of the person in front of the camera") },
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = {
+                people.meet(newPerson)
+                meetingNow = true
+                newPerson = ""
+            }, enabled = newPerson.isNotBlank() && people.ready) { Text("Learn face") }
+        }
+    }
+}
+
+// ---- Device: key, appliance, neck, screen, phone care ----
+
+@Composable
+fun DevicePage(
+    settings: Settings,
+    gemini: GeminiLive,
+    heat: HeatWatch,
+    neck: Neck,
+    desk: DeskLink,
+    player: MusicControl,
+    onFindScreen: () -> Unit
+) {
+    // A quick health check: everything important at a glance, refreshed every second
+    StatusChecks(settings, gemini, heat, neck, player)
+
+    // It stopped unexpectedly last time: what went wrong, to copy and share
+    val context = LocalContext.current
+    var crash by remember { mutableStateOf(CrashReport.read(context.filesDir)) }
+    var crashCopied by remember { mutableStateOf(false) }
+    crash?.let { report ->
+        InfoCard(
+            "Orbit stopped unexpectedly",
+            report.lineSequence().first() + ". Copy the report to share it when asking for help " +
+                "(it only says where in Orbit's code it stopped, nothing about you)."
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Orbit crash report", report))
+                    crashCopied = true
+                }) { Text(if (crashCopied) "Copied" else "Copy report") }
+                TextButton(onClick = {
+                    CrashReport.clear(context.filesDir)
+                    crash = null
+                }) { Text("Dismiss") }
+            }
+        }
+    }
+
+    // A newer Orbit is out (it checks GitHub once a day)
+    Updates(settings, BuildConfig.VERSION_NAME).available()?.let { newer ->
+        val links = LocalUriHandler.current
+        InfoCard(
+            "Orbit $newer is out",
+            "You have ${BuildConfig.VERSION_NAME}. On the release page, download the .apk under Assets " +
+                "and open it: it installs over this one and keeps everything (settings, memories, your key)."
+        ) {
+            OutlinedButton(onClick = { links.openUri(RELEASES_PAGE) }) { Text("See what's new") }
+        }
+    }
+    SwitchSetting(
+        "Tell me about updates",
+        "Once a day it asks GitHub for the latest version number. Nothing about you is sent.",
+        settings.updateCheck
+    ) { settings.updateCheck = it }
+
+    SettingTitle(
+        "Gemini key",
+        "Orbit talks through Google's Gemini. A key is free: Get a free key → sign in and copy it → Paste → Test."
+    )
+    KeySetup(settings, gemini)
+
+    ApplianceSettings(settings)
+
+    SwitchSetting(
+        "Night schedule",
+        "Between these hours the eyes dim, or it sleeps (it still wakes if it sees you).",
+        settings.nightOn
+    ) { settings.nightOn = it }
+    if (settings.nightOn) {
+        ChoiceRow {
+            Choice("Dim", !settings.nightSleep) { settings.nightSleep = false }
+            Choice("Sleep", settings.nightSleep) { settings.nightSleep = true }
+        }
+        SettingTitle("Night starts: ${hourLabel(settings.nightStart.toInt())}", "")
+        Slider(value = settings.nightStart, onValueChange = { settings.nightStart = it }, valueRange = 0f..23f, steps = 22)
+        SettingTitle("Night ends: ${hourLabel(settings.nightEnd.toInt())}", "")
+        Slider(value = settings.nightEnd, onValueChange = { settings.nightEnd = it }, valueRange = 0f..23f, steps = 22)
+    }
+
+    SwitchSetting(
+        "GLaDOS mode",
+        "For hanging Orbit upside down from a shelf or the ceiling. The eyes and cameras turn the " +
+            "right way up, and the neck's turn and tilt swap to match. Hanging above your screen, " +
+            "Find my screen looks down for it. After hanging it, check the neck's Look up and Look " +
+            "down limits, and give the cable a loop so it never carries the weight.",
+        settings.glados
+    ) { settings.glados = it }
+
+    MoreOptions(if (settings.neckOn) "Neck" else "Add a neck (optional)") {
+        NeckSettings(settings, neck, gemini, onFindScreen)
+    }
+    MoreOptions("Looking at your computer screen") { ComputerSettings(settings, desk) }
+    MoreOptions("Tracking and phone care") {
+        SettingTitle("Follow side to side", "How far the eyes move when you move left and right.")
+        Slider(value = settings.gainX, onValueChange = { settings.gainX = it }, valueRange = 0.5f..3f)
+        SettingTitle("Follow up and down", "How far the eyes move when you move up and down.")
+        Slider(value = settings.gainY, onValueChange = { settings.gainY = it }, valueRange = 0.5f..5f)
+        SwitchSetting("Flip side to side", "Turn on if the eyes move the opposite way from you.", settings.flipX) {
+            settings.flipX = it
+        }
+        SettingTitle(
+            "Doze after: ${settings.dozeAfter.toInt()} minutes",
+            "With nobody around this long, the eyes dim and drift (protects the screen, keeps the phone cool)."
+        )
+        Slider(value = settings.dozeAfter, onValueChange = { settings.dozeAfter = it }, valueRange = 1f..15f)
+        SettingTitle(
+            "Then sleep after: " + if (settings.sleepAfterDoze < 1f) "never" else "${settings.sleepAfterDoze.toInt()} more minutes",
+            "After dozing this long, it falls properly asleep (the floating z's). It still wakes when it sees you."
+        )
+        Slider(value = settings.sleepAfterDoze, onValueChange = { settings.sleepAfterDoze = it }, valueRange = 0f..60f)
+        Text(
+            "Phone temperature: ${heat.describe()}. Warm (42°C+): dimmer eyes, fewer face checks. Hot (46°C+): " +
+                "it sleeps until it cools down.",
+            color = Muted, fontSize = 14.sp
+        )
+    }
+    MoreOptions("About Orbit") { AboutPage() }
+}
+
+// One line of the status card: ✓ working, • fine but worth knowing, ✗ needs attention
+private class Check(val state: Int, val text: String)
+
+@Composable
+private fun StatusChecks(settings: Settings, gemini: GeminiLive, heat: HeatWatch, neck: Neck, player: MusicControl) {
+    val context = LocalContext.current
+    var checks by remember { mutableStateOf(emptyList<Check>()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            heat.check()
+            checks = statusChecks(context, settings, gemini, heat, neck, player)
+            delay(1000)
+        }
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Accent.copy(alpha = 0.08f))
+            .border(1.dp, Accent.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text("Status", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+        checks.forEach { check ->
+            Row(verticalAlignment = Alignment.Top) {
+                Text(
+                    when (check.state) { 1 -> "✓"; -1 -> "✗"; else -> "•" },
+                    color = when (check.state) { 1 -> Color(0xFF7BE495); -1 -> Color(0xFFFF8A80); else -> Color(0xFFFFC857) },
+                    fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.width(24.dp)
+                )
+                Text(check.text, fontSize = 14.sp, color = Ink, lineHeight = 20.sp)
+            }
+        }
+    }
+}
+
+private fun statusChecks(
+    context: android.content.Context, settings: Settings, gemini: GeminiLive, heat: HeatWatch, neck: Neck, player: MusicControl
+): List<Check> {
+    val list = mutableListOf<Check>()
+    val allowed = { p: String ->
+        androidx.core.content.ContextCompat.checkSelfPermission(context, p) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+    // Internet
+    val net = context.getSystemService(android.net.ConnectivityManager::class.java)
+    val online = net?.getNetworkCapabilities(net.activeNetwork)
+        ?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+    list += if (online) Check(1, "Internet") else Check(-1, "No internet: Orbit can't talk until it's back")
+    list += if (gemini.hasKey()) Check(1, "Gemini key added") else Check(-1, "No Gemini key yet (below)")
+    // Camera and microphone
+    val camera = allowed(android.Manifest.permission.CAMERA)
+    val microphone = allowed(android.Manifest.permission.RECORD_AUDIO)
+    list += when {
+        !camera || !microphone -> Check(-1, "Not allowed: " + listOfNotNull(if (!camera) "camera" else null, if (!microphone) "microphone" else null).joinToString(" and ") + " (Android settings → Apps → Orbit → Permissions)")
+        neck.seesYou() -> Check(1, "Camera and microphone · it sees you right now")
+        else -> Check(1, "Camera and microphone · nobody in view at the moment")
+    }
+    list += if (settings.wakeWordOn) Check(1, "Listening for its name") else Check(0, "Wake word off (tap the eyes to talk)")
+    // Neck
+    if (settings.neckOn) {
+        val link = neck.link
+        list += when {
+            link.connected -> Check(1, "Neck connected" + (if (link.firmware > 0) " · firmware ${link.firmware}" else "") +
+                (if (link.updateAvailable()) " · an update is ready (Neck, below)" else ""))
+            else -> Check(-1, "Neck: ${link.status}")
+        }
+        if (link.connected && neck.doing.isNotEmpty()) list += Check(0, "Head: ${neck.doing}")
+    } else {
+        list += Check(0, "No neck")
+    }
+    list += if (player.hasAccess()) Check(1, "Music apps connected") else Check(0, "Music apps not connected (radio still works)")
+    list += if (settings.weatherTown.isNotBlank()) Check(1, "Weather for ${settings.weatherTown}") else Check(0, "No town for the weather yet (ask it \"what's the weather?\")")
+    // Power and temperature
+    val battery = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+    val plugged = (battery?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+    val percent = battery?.let {
+        val level = it.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+        val scale = it.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+        if (level >= 0 && scale > 0) level * 100 / scale else -1
+    } ?: -1
+    list += if (plugged) Check(1, "Plugged in" + (if (percent >= 0) " · battery $percent %" else ""))
+    else Check(0, "On battery" + (if (percent >= 0) " ($percent %)" else "") + ": plug it in to keep it running")
+    list += when (heat.level) {
+        0 -> Check(1, "Phone temperature: ${heat.describe()}")
+        1 -> Check(0, "Phone temperature: ${heat.describe()} (resting a little)")
+        else -> Check(-1, "Phone temperature: ${heat.describe()} (sleeping to cool down)")
+    }
+    return list
+}
+
+// "Teach it your voice": say its name 10 times; it learns how sure its ear should be for you
+@Composable
+fun LearnMyVoice(settings: Settings, wake: WakeWord, name: String) {
+    var training by remember { mutableStateOf(wake.training) }
+    var takes by remember { mutableIntStateOf(0) }
+    var ready by remember { mutableStateOf(false) }
+    var last by remember { mutableFloatStateOf(0f) }
+    var result by remember { mutableStateOf("") }
+    var hasRecordings by remember { mutableStateOf(wake.myVoiceFolder.list()?.isNotEmpty() == true) }
+    // Follow the training while it runs (it happens on the wake word's own thread)
+    LaunchedEffect(training) {
+        val t = training ?: return@LaunchedEffect
+        while (true) {
+            takes = t.takes
+            ready = t.ready
+            last = t.lastScore
+            if (t.done) {
+                result = t.result
+                hasRecordings = true
+                training = null
+                break
+            }
+            delay(200)
+        }
+    }
+    val custom = settings.earThreshold < STANDARD_EAR_THRESHOLD
+    SettingTitle(
+        "Teach it your voice",
+        "Say \"${settings.wakePhrase.split(",").first().trim().replaceFirstChar { it.uppercase() }}\" " +
+            "$TRAINING_TAKES times, pausing between each, and $name learns how your voice sounds to its " +
+            "ear. The recordings stay on this phone." +
+            if (custom) " Now set for your voice." else ""
+    )
+    val t = training
+    if (t != null) {
+        Text(
+            when {
+                !ready -> "Getting ready…"
+                takes == 0 -> "Say it now"
+                else -> "$takes of $TRAINING_TAKES  ·  last one: ${(last * 100).toInt()}% sure"
+            },
+            color = Accent
+        )
+        OutlinedButton(onClick = {
+            wake.stopTraining()
+            training = null
+        }) { Text("Stop") }
+    } else {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = {
+                result = ""
+                training = wake.startTraining()
+                if (training == null) result = "Couldn't start: the fast ear isn't ready yet."
+            }) { Text(if (custom) "Teach it again" else "Start") }
+            if (custom) {
+                OutlinedButton(onClick = {
+                    settings.earThreshold = STANDARD_EAR_THRESHOLD
+                    result = "Back to the standard setting."
+                }) { Text("Reset") }
+            }
+        }
+        if (result.isNotEmpty()) Text(result, color = Accent, fontSize = 14.sp)
+        if (hasRecordings) {
+            TextButton(onClick = {
+                wake.myVoiceFolder.deleteRecursively()
+                hasRecordings = false
+            }) { Text("Delete my recordings") }
+        }
+    }
+}
+
