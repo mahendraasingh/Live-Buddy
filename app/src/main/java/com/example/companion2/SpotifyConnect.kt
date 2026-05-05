@@ -141,3 +141,152 @@ class SpotifyConnect(private val settings: Settings) {
                 !response.isSuccessful -> throw IllegalStateException("Spotify said ${response.code}")
             }
             return if (text.isBlank()) null else JSONObject(text)
+        }
+    }
+
+    // ---- Following what's playing ----
+
+    fun startWatching() {
+        if (watching || !connected) return
+        watching = true
+        thread(name = "spotify-watch") {
+            while (watching && connected) {
+                try {
+                    refresh()
+                } catch (e: Exception) {
+                    Log.w("Orbit", "Spotify check failed", e)
+                }
+                Thread.sleep(8000)
+            }
+            watching = false
+        }
+    }
+
+    fun stopWatching() {
+        watching = false
+    }
+
+    private fun refresh() {
+        val state = api("GET", "/me/player")
+        if (state == null) {
+            playing = false
+            return
+        }
+        playing = state.optBoolean("is_playing")
+        device = state.optJSONObject("device")?.optString("name").orEmpty()
+        val item = state.optJSONObject("item") ?: return
+        val newTitle = item.optString("name")
+        val artists = item.optJSONArray("artists") ?: JSONArray()
+        val newArtist = (0 until artists.length()).joinToString { artists.getJSONObject(it).optString("name") }
+        if (newTitle != title || newArtist != artist) {
+            title = newTitle
+            artist = newArtist
+            color = albumColor(item)
+            if (playing) onSong?.invoke(newTitle, newArtist)
+        }
+    }
+
+    // The smallest album picture, boiled down to one colour for the eyes
+    private fun albumColor(item: JSONObject): Int? = try {
+        val images = item.optJSONObject("album")?.optJSONArray("images") ?: JSONArray()
+        val url = (0 until images.length()).map { images.getJSONObject(it) }
+            .minByOrNull { it.optInt("width", 9999) }?.optString("url")
+        url?.let {
+            client.newCall(Request.Builder().url(it).build()).execute().use { response ->
+                response.body?.bytes()?.let { bytes -> BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
+            }
+        }?.let { mainColor(it) }
+    } catch (e: Exception) {
+        null
+    }
+
+    // ---- Controls (call from a background thread; they wait for Spotify) ----
+
+    fun control(action: String): String {
+        try {
+            when (action) {
+                "pause" -> api("PUT", "/me/player/pause")
+                "resume" -> api("PUT", "/me/player/play")
+                "next" -> api("POST", "/me/player/next")
+                "previous" -> api("POST", "/me/player/previous")
+                "louder", "quieter" -> {
+                    val now = api("GET", "/me/player")?.optJSONObject("device")?.optInt("volume_percent", 50) ?: 50
+                    val to = (now + if (action == "louder") 15 else -15).coerceIn(0, 100)
+                    api("PUT", "/me/player/volume?volume_percent=$to")
+                }
+                "like" -> return "Liking songs on the computer isn't supported yet (but I'll remember you like it)"
+                else -> return "Unknown action"
+            }
+            if (action == "pause") playing = false
+            return "Done on the computer (Spotify): $action"
+        } catch (e: Exception) {
+            return e.message ?: "Spotify didn't answer"
+        }
+    }
+
+    // "Play some jazz": finds a matching playlist (or song) and plays it on the active device,
+    // or on a computer if nothing's active
+    fun play(query: String): String {
+        try {
+            val found = api("GET", "/search?q=${Uri.encode(query)}&type=playlist,track&limit=1")
+            val playlist = found?.optJSONObject("playlists")?.optJSONArray("items")?.optJSONObject(0)
+            val track = found?.optJSONObject("tracks")?.optJSONArray("items")?.optJSONObject(0)
+            // Words like "some", "music", "for" suggest a mood or genre (a playlist); otherwise a song
+            val moody = listOf("some", "music", "for ", "playlist", "mix", "vibes", "chill", "focus")
+                .any { it in query.lowercase() }
+            val body = when {
+                moody && playlist != null -> JSONObject().put("context_uri", playlist.getString("uri"))
+                track != null -> JSONObject().put("uris", JSONArray().put(track.getString("uri")))
+                playlist != null -> JSONObject().put("context_uri", playlist.getString("uri"))
+                else -> return "Couldn't find \"$query\" on Spotify"
+            }
+            var target = ""
+            if (api("GET", "/me/player") == null) {
+                // Nothing active: pick a computer (or anything) that has Spotify open
+                val devices = api("GET", "/me/player/devices")?.optJSONArray("devices") ?: JSONArray()
+                val list = (0 until devices.length()).map { devices.getJSONObject(it) }
+                val pick = list.firstOrNull { it.optString("type").equals("Computer", true) } ?: list.firstOrNull()
+                    ?: return "Spotify isn't open on your computer. Open it there, then ask again."
+                target = "?device_id=" + pick.getString("id")
+            }
+            api("PUT", "/me/player/play$target", body)
+            playing = true
+            val name = if (body.has("context_uri")) playlist?.optString("name") else track?.optString("name")
+            return "Playing on Spotify: $name"
+        } catch (e: Exception) {
+            return e.message ?: "Spotify didn't answer"
+        }
+    }
+
+    // Quieter while you talk to Orbit, and back afterwards
+    fun duck() {
+        if (!playing || ducked) return
+        ducked = true
+        thread(name = "spotify-duck") {
+            try {
+                val now = api("GET", "/me/player")?.optJSONObject("device")?.optInt("volume_percent", -1) ?: -1
+                if (now > 0) {
+                    volumeBeforeDuck = now
+                    api("PUT", "/me/player/volume?volume_percent=${(now * 0.12f).toInt()}")
+                }
+            } catch (e: Exception) {
+                Log.w("Orbit", "Spotify duck failed", e)
+            }
+        }
+    }
+
+    fun unduck() {
+        if (!ducked) return
+        ducked = false
+        val back = volumeBeforeDuck
+        volumeBeforeDuck = -1
+        if (back < 0) return
+        thread(name = "spotify-unduck") {
+            try {
+                api("PUT", "/me/player/volume?volume_percent=$back")
+            } catch (e: Exception) {
+                Log.w("Orbit", "Spotify unduck failed", e)
+            }
+        }
+    }
+}
