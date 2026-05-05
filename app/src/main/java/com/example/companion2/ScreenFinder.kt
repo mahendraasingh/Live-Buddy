@@ -59,3 +59,80 @@ class ScreenFinder(
                 // when the head tilts up; the back camera looks up when the head tilts down (all
                 // the way down = the back camera at its highest).
                 // Hanging, it's the other way round (the screen is usually below).
+                val heights = tilts.second.map { side.first to it }
+                val best = pick(heights, key, "Which photo shows the computer screen most completely, " +
+                    "closest to the middle of the photo from top to bottom?") ?: side
+                // Point there and remember it
+                neck.manualAim = best
+                settings.screenPan = best.first
+                settings.screenTilt = best.second
+                settings.screenSpotBack = usingBack
+                settings.screenSpotSet = true
+                done(null)
+            } catch (e: Exception) {
+                Log.e("Orbit", "Finding the screen failed", e)
+                neck.manualAim = null
+                done("something went wrong (${e.message ?: e.javaClass.simpleName})")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    // Turns to each pose, takes a photo, and asks Gemini which one answers the question.
+    // Returns that pose, or null if none of the photos shows a screen.
+    private fun pick(poses: List<Pair<Float, Float>>, key: String, question: String): Pair<Float, Float>? {
+        val photos = mutableListOf<ByteArray>()
+        val taken = mutableListOf<Pair<Float, Float>>()
+        for (pose in poses) {
+            neck.manualAim = pose
+            gemini.showExpression("searching", 2500)
+            gemini.keepAlive()  // don't let an open conversation end from the quiet
+            Thread.sleep(1300)  // let the head get there and the camera settle
+            snap()?.let {
+                photos.add(it)
+                taken.add(pose)
+            }
+        }
+        if (photos.isEmpty()) return null
+        val answer = GeminiText.askAboutPhotos(
+            key,
+            "These photos were taken by a small desk robot turning its head to look around a " +
+                "room. $question Only choose a photo where you can clearly see a computer screen or " +
+                "monitor; never guess. Answer with just the photo number, or 0 if none clearly shows one.",
+            photos
+        ) ?: return null
+        val number = Regex("\\d+").find(answer)?.value?.toIntOrNull() ?: return null
+        return taken.getOrNull(number - 1)
+    }
+
+    // One photo from the camera (waits up to 6 seconds)
+    private fun snap(): ByteArray? {
+        val ready = CountDownLatch(1)
+        var photo: ByteArray? = null
+        val deliver: (ByteArray?) -> Unit = {
+            photo = it
+            ready.countDown()
+        }
+        if (usingBack) {
+            backPhoto(deliver)
+        } else {
+            val ask = gemini.onLook ?: return null
+            ask(false, deliver)
+        }
+        ready.await(6, TimeUnit.SECONDS)
+        return photo
+    }
+}
+
+// The tilts Find my screen tries (negative = face up, positive = face down): the rows of the wide
+// look, then the heights of the last step. The front camera looks the way the face does; the back
+// camera the opposite way. On the desk the screen is usually above Orbit; hanging (GLaDOS mode),
+// below it.
+fun searchTilts(hanging: Boolean, usingBack: Boolean, up: Float, down: Float): Pair<List<Float>, List<Float>> =
+    when {
+        hanging && usingBack -> listOf(-up * 0.7f, 0f) to listOf(-up, -up * 0.7f, -up * 0.4f, 0f, down * 0.4f)
+        hanging -> listOf(down * 0.7f, 0f) to listOf(down, down * 0.7f, down * 0.4f, 0f, -up * 0.3f)
+        usingBack -> listOf(down * 0.7f, 0f) to listOf(down, down * 0.7f, down * 0.4f, 0f, -up * 0.4f)
+        else -> listOf(0f) to listOf(-up * 0.7f, -up * 0.3f, 0f, down * 0.3f)
+    }
