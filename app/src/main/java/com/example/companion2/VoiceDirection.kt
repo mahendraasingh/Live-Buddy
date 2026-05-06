@@ -124,3 +124,120 @@ class VoiceDirection {
                         lastR = r
                         energy += l * l + r * r
                         diff += (l - r) * (l - r)
+                    } else {
+                        left[i] = 0.0
+                        right[i] = 0.0
+                    }
+                    leftIm[i] = 0.0
+                    rightIm[i] = 0.0
+                }
+                val rms = sqrt(energy / (2 * chunk))
+                level = (rms * 12).toFloat().coerceIn(0f, 1f)
+                // Is it real stereo? (some phones copy one microphone to both sides)
+                if (rms > 0.005) {
+                    if (diff < energy * 0.0005) identical++ else different++
+                    if (identical + different >= 10) stereo = different > identical
+                }
+                // Only work it out for sounds well above the background noise
+                if (rms < noise * 3 || rms < 0.004) {
+                    noise += (rms - noise) * 0.05
+                    continue
+                }
+                fft(left, leftIm, false)
+                fft(right, rightIm, false)
+                // Cross-power spectrum, every frequency weighted equally (GCC-PHAT), speech band only
+                val low = (300.0 * n / rate).toInt()
+                val high = (5000.0 * n / rate).toInt()
+                for (k in 0 until n) {
+                    val bin = if (k <= n / 2) k else n - k
+                    if (bin < low || bin > high) {
+                        left[k] = 0.0
+                        leftIm[k] = 0.0
+                        continue
+                    }
+                    val re = left[k] * right[k] + leftIm[k] * rightIm[k]
+                    val im = leftIm[k] * right[k] - left[k] * rightIm[k]
+                    val mag = sqrt(re * re + im * im) + 1e-12
+                    left[k] = re / mag
+                    leftIm[k] = im / mag
+                }
+                fft(left, leftIm, true)
+                // The delay with the strongest match (positive = the left side heard it later: it came from the right)
+                var bestLag = 0
+                var best = -1.0
+                var sum = 0.0
+                for (lag in -maxLag..maxLag) {
+                    val v = left[(lag + n) % n]
+                    sum += abs(v)
+                    if (v > best) {
+                        best = v
+                        bestLag = lag
+                    }
+                }
+                val mean = sum / (2 * maxLag + 1)
+                if (best < mean * 2.5) continue  // no clear winner (echoes, noise)
+                // A little finer than one sample: fit a curve through the peak and its neighbours
+                val a = left[(bestLag - 1 + n) % n]
+                val c = left[(bestLag + 1 + n) % n]
+                val shift = if (a - 2 * best + c != 0.0) 0.5 * (a - c) / (a - 2 * best + c) else 0.0
+                val lag = bestLag + shift.coerceIn(-0.5, 0.5)
+                val raw = (lag / 21.0).toFloat().coerceIn(-1f, 1f)
+                val now = if (flip) -raw else raw
+                direction = if (System.currentTimeMillis() - directionAt > 1000) now else direction + (now - direction) * 0.5f
+                directionAt = System.currentTimeMillis()
+            }
+        } finally {
+            recorder.stop()
+            recorder.release()
+            status = ""
+        }
+    }
+
+    // In-place fast Fourier transform (n a power of two); inverse = true for the way back
+    private fun fft(re: DoubleArray, im: DoubleArray, inverse: Boolean) {
+        val n = re.size
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while (j and bit != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                var t = re[i]; re[i] = re[j]; re[j] = t
+                t = im[i]; im[i] = im[j]; im[j] = t
+            }
+        }
+        var length = 2
+        while (length <= n) {
+            val angle = 2 * PI / length * (if (inverse) 1 else -1)
+            val wRe = cos(angle)
+            val wIm = sin(angle)
+            var i = 0
+            while (i < n) {
+                var curRe = 1.0
+                var curIm = 0.0
+                for (k in 0 until length / 2) {
+                    val aRe = re[i + k]
+                    val aIm = im[i + k]
+                    val bRe = re[i + k + length / 2] * curRe - im[i + k + length / 2] * curIm
+                    val bIm = re[i + k + length / 2] * curIm + im[i + k + length / 2] * curRe
+                    re[i + k] = aRe + bRe
+                    im[i + k] = aIm + bIm
+                    re[i + k + length / 2] = aRe - bRe
+                    im[i + k + length / 2] = aIm - bIm
+                    val next = curRe * wRe - curIm * wIm
+                    curIm = curRe * wIm + curIm * wRe
+                    curRe = next
+                }
+                i += length
+            }
+            length = length shl 1
+        }
+        if (inverse) for (i in 0 until n) {
+            re[i] /= n
+            im[i] /= n
+        }
+    }
+}
