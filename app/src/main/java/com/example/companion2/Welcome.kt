@@ -100,3 +100,91 @@ fun Welcome(settings: Settings, gemini: GeminiLive, onDone: () -> Unit) {
                                 val wide by animateDpAsState(if (i == step) 22.dp else 7.dp, tween(250), label = "dot")
                                 Box(
                                     Modifier
+                                        .height(7.dp)
+                                        .width(wide)
+                                        .clip(CircleShape)
+                                        .background(if (i <= step) Accent else Hairline)
+                                )
+                            }
+                        }
+                        if (step < steps.lastIndex) {
+                            TextButton(onClick = onDone) { Text("Skip setup", color = Muted, fontSize = 15.sp) }
+                        }
+                    }
+
+                    AnimatedContent(
+                        targetState = step,
+                        transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(160)) },
+                        modifier = Modifier.weight(1f),
+                        label = "step"
+                    ) { shown ->
+                        Column(
+                            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 20.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Text(
+                                steps[shown].title, fontSize = 32.sp, fontWeight = FontWeight.SemiBold,
+                                color = Ink, letterSpacing = (-0.4).sp
+                            )
+                            Text(steps[shown].text, fontSize = 16.sp, color = Muted, lineHeight = 23.sp)
+                            when (shown) {
+                                1 -> KeySetup(settings, gemini)
+                                2 -> {
+                                    OutlinedTextField(
+                                        value = settings.companionName,
+                                        onValueChange = { settings.companionName = it },
+                                        singleLine = true,
+                                        label = { Text("Name") },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    VoicePicker(settings, gemini)
+                                }
+                                3 -> OutlinedTextField(
+                                    value = settings.userName,
+                                    onValueChange = { settings.userName = it },
+                                    singleLine = true,
+                                    label = { Text("Your name") },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                4 -> {
+                                    ApplianceSettings(settings)
+                                    Text(
+                                        "Tip: turn on your phone's battery protection (Samsung: \"Protect " +
+                                            "battery\") so it stays healthy while plugged in all day.",
+                                        color = Muted, fontSize = 14.sp
+                                    )
+                                }
+                                5 -> if (!gemini.hasKey()) {
+                                    Text(
+                                        "No key yet, so I can't talk. Add one any time: press and hold " +
+                                            "my eyes → Conversation.",
+                                        color = Accent, fontSize = 15.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Back and Next
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (step > 0) {
+                            Text(
+                                "Back", color = Muted, fontSize = 16.sp,
+                                modifier = Modifier.clip(CircleShape).clickable { step-- }.padding(horizontal = 16.dp, vertical = 12.dp)
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        val label = when {
+                            step == 1 && !gemini.hasKey() -> "Later"
+                            else -> steps[step].next
+                        }
+                        Button(
+                            onClick = { if (step < steps.lastIndex) step++ else onDone() },
+                            modifier = Modifier.height(54.dp).width(200.dp)
+                        ) { Text(label, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) }
+                    }
+                }
+            }
+        }
+    }
+}
