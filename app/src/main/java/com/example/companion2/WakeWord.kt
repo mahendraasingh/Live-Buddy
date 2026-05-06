@@ -143,3 +143,173 @@ class WakeWord(private val context: Context, private val settings: Settings) {
             val out = File(modelDir, entry.name)
             // Never write outside the model folder, whatever the download contains
             if (!out.canonicalPath.startsWith(root)) throw IOException("unexpected file in download")
+            if (entry.isDirectory) {
+                out.mkdirs()
+            } else {
+                out.parentFile?.mkdirs()
+                out.outputStream().use { zip.copyTo(it) }
+            }
+            entry = zip.nextEntry
+        }
+    }
+
+    // Called with each 50 ms of microphone sound while no conversation is open
+    fun listen(sound: ByteArray) {
+        // Learning your voice: the sound goes to the training (and it doesn't wake meanwhile)
+        training?.let { t ->
+            if (queued.get() > 20) return
+            queued.incrementAndGet()
+            worker.execute {
+                try {
+                    val ear = trainingEar ?: return@execute
+                    if (t.feed(sound, ear.accept(sound))) finishTraining(t)
+                } catch (e: Exception) {
+                    Log.e("Orbit", "Voice training failed", e)
+                } finally {
+                    queued.decrementAndGet()
+                }
+            }
+            return
+        }
+        val fast = ear?.takeIf { settings.fastWake && onlyOrbitNames(settings.wakePhrase) }
+        if (fast != null) {
+            hear(fast, sound)
+            return
+        }
+        val loaded = model
+        if (loaded == null) {
+            // Switched from the fast ear to other wake words: get the speech recognizer ready
+            if (!preparing) prepare()
+            return
+        }
+        lastSoundAt = System.currentTimeMillis()
+        // If the phone falls behind, skip sound rather than pile it up
+        if (queued.get() > 20) return
+        queued.incrementAndGet()
+        worker.execute {
+            try {
+                val phrases = wakePhrases(settings.wakePhrase)
+                if (phrases.isEmpty()) return@execute
+                if (recognizer == null || phrases != phrasesInUse) {
+                    recognizer?.close()
+                    // Only the wake words, or "[unk]" (anything else)
+                    recognizer = Recognizer(loaded, 16000f, JSONArray(phrases + "[unk]").toString())
+                    phrasesInUse = phrases
+                }
+                val r = recognizer ?: return@execute
+                val finished = r.acceptWaveForm(sound, sound.size)
+                val result = JSONObject(if (finished) r.result else r.partialResult)
+                val heard = result.optString("text").ifEmpty { result.optString("partial") }
+                if (heard.isNotBlank()) lastHeard = heard
+                val firstWords = phrases.map { it.substringBefore(" ") }.toSet()
+                if (heard.split(" ").any { it in firstWords }) onMaybe?.invoke()
+                if (phrases.any { heard.contains(it) }) {
+                    r.reset()
+                    lastWakeAt = System.currentTimeMillis()
+                    onHeard?.invoke()
+                }
+            } catch (e: Exception) {
+                Log.e("Orbit", "Wake word listening failed", e)
+            } finally {
+                queued.decrementAndGet()
+            }
+        }
+    }
+
+    // Starts learning your voice: say its name 10 times. Returns the training to watch.
+    fun startTraining(): VoiceTraining? {
+        val fresh = try {
+            OrbitEar(context)
+        } catch (e: Exception) {
+            Log.e("Orbit", "Couldn't start voice training", e)
+            return null
+        }
+        stopTraining()
+        myVoiceFolder.deleteRecursively()  // new takes replace the old ones
+        trainingEar = fresh
+        return VoiceTraining(myVoiceFolder).also { training = it }
+    }
+
+    fun stopTraining() {
+        training = null
+        val old = trainingEar
+        trainingEar = null
+        worker.execute { old?.close() }
+    }
+
+    // All 10 takes are in: use the new setting, and go back to listening as usual
+    private fun finishTraining(t: VoiceTraining) {
+        settings.earThreshold = t.threshold
+        stopTraining()
+        ear?.reset()
+    }
+
+    // The fast ear: scores the sound every 80 ms. Answers once, then ignores itself for a moment
+    // (so one "Orbit" can't wake it twice).
+    private fun hear(fast: OrbitEar, sound: ByteArray) {
+        val now0 = System.currentTimeMillis()
+        // After a gap (a conversation, sleep), start fresh rather than join old sound to new
+        val gap = now0 - lastSoundAt > 500
+        lastSoundAt = now0
+        if (queued.get() > 20) return
+        queued.incrementAndGet()
+        worker.execute {
+            try {
+                if (gap) {
+                    fast.reset()
+                    earStreak = 0
+                }
+                val score = fast.accept(sound) ?: return@execute
+                val now = System.currentTimeMillis()
+                if (now - earFiredAt < 1500) return@execute
+                if (score >= EAR_MAYBE) {
+                    lastHeard = "sounded %d%% like its name".format((score * 100).toInt())
+                    if (now - earMaybeAt > 1000) {
+                        earMaybeAt = now
+                        onMaybe?.invoke()
+                    }
+                }
+                // Sure twice in a row (160 ms): a single blip from a noise or a TV doesn't count.
+                // Costs 80 ms, halves false wakes.
+                // How sure it must be: standard, or lower if it learned your voice
+                val sure = settings.earThreshold.coerceIn(LOWEST_EAR_THRESHOLD, STANDARD_EAR_THRESHOLD)
+                earStreak = if (score >= sure) earStreak + 1 else 0
+                if (earStreak >= 2) {
+                    earStreak = 0
+                    earFiredAt = now
+                    fast.reset()
+                    lastWakeAt = now
+                    onHeard?.invoke()
+                }
+            } catch (e: Exception) {
+                Log.e("Orbit", "Fast wake word listening failed", e)
+            } finally {
+                queued.decrementAndGet()
+            }
+        }
+    }
+}
+
+// How sure the fast ear must be (0 to 1): enough to drop the music, enough to answer
+private const val EAR_MAYBE = 0.15f
+
+// Passes data straight through, reporting how many bytes have gone by (for download progress)
+private class CountingStream(input: InputStream, private val onProgress: (Long) -> Unit) :
+    FilterInputStream(input) {
+    private var count = 0L
+
+    override fun read(): Int {
+        val b = super.read()
+        if (b >= 0) onProgress(++count)
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = super.read(b, off, len)
+        if (n > 0) {
+            count += n
+            onProgress(count)
+        }
+        return n
+    }
+}
