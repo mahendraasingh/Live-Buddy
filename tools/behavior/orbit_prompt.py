@@ -323,3 +323,268 @@ def string_map(src: str, name: str, file_label: str) -> dict:
 
 
 # ----------------------------------------------------------------------------------------------
+# Orbit's pieces
+# ----------------------------------------------------------------------------------------------
+
+@dataclass
+class OrbitSource:
+    """Everything the bench needs from the app, read from the Kotlin files."""
+    model: str
+    voice: str
+    constants: dict             # TRUTHFUL, PHOTO_RULES, LANGUAGE_RULE, QUIET_RULES, GREETING
+    personalities: dict
+    default_personality: str
+    expressions: list
+    paragraphs: dict            # inline instruction paragraphs, as Chains (rendered later)
+    look_texts: dict            # wording the app uses when answering a look
+    express_tool: dict
+    look_tool: dict
+
+
+def _read(path: Path) -> str:
+    if not path.exists():
+        raise ExtractionError(f"{path} doesn't exist (was it renamed?)")
+    return path.read_text(encoding="utf-8")
+
+
+def load(src_dir: Path = APP_SRC) -> OrbitSource:
+    live_path, settings_path = src_dir / "GeminiLive.kt", src_dir / "Settings.kt"
+    live, settings = _read(live_path), _read(settings_path)
+    expressions_src = _read(src_dir / "Expressions.kt") if (src_dir / "Expressions.kt").exists() else ""
+
+    constants = {
+        name: const_string(live, name, "GeminiLive.kt")
+        for name in ("TRUTHFUL", "PHOTO_RULES", "LANGUAGE_RULE", "QUIET_RULES")
+    }
+    constants["GREETING"] = const_string(settings, "GREETING", "Settings.kt")
+    model = const_string(settings, "GEMINI_MODEL", "Settings.kt")
+
+    personalities = string_map(settings, "PERSONALITIES", "Settings.kt")
+    m = re.search(r"val\s+DEFAULT_PERSONALITY\s*=\s*PERSONALITIES\.getValue\(\s*\"([^\"]+)\"\s*\)", settings)
+    if not m or m.group(1) not in personalities:
+        raise ExtractionError("Couldn't work out DEFAULT_PERSONALITY in Settings.kt")
+    default_personality = personalities[m.group(1)]
+
+    m = re.search(r"var\s+voice\s+by\s+text\(\s*\"voice\"\s*,\s*\"([^\"]+)\"\s*\)", settings)
+    if not m:
+        raise ExtractionError("Couldn't find the default voice (var voice by text(\"voice\", ...)) in Settings.kt")
+    voice = m.group(1)
+
+    # EXPRESSIONS: in Settings.kt today; Expressions.kt is checked too in case it moves there
+    expressions = None
+    for text, label in ((settings, "Settings.kt"), (expressions_src, "Expressions.kt")):
+        if re.search(r"\bval\s+EXPRESSIONS\s*=", text):
+            expressions = string_list(text, "EXPRESSIONS", label)
+            break
+    if not expressions:
+        raise ExtractionError("Couldn't find val EXPRESSIONS = listOf(...) in Settings.kt or Expressions.kt")
+
+    # The instruction paragraphs written inline in instructions(), found by a few words each.
+    # They're checked to still be in the same order as in the app.
+    body = function_body(live, r"private fun instructions\(\)", "GeminiLive.instructions()")
+    anchors = [
+        ("name", "Your name is "),
+        ("nicknames", "People call you Orbit or Orby."),
+        ("truthful", "$TRUTHFUL"),
+        ("woken", "They've just called you by name"),
+        ("language", "$LANGUAGE_RULE"),
+        ("quiet", "$QUIET_RULES"),
+        ("date", "It is currently $now."),
+        ("expressions", "You have expressive eyes."),
+        ("tools_silent", "Your tools work silently in the background."),
+        ("vision", "You can see through your camera with the look tool"),
+    ]
+    paragraphs = {key: find_chain(body, anchor, f"the {key} part of instructions()") for key, anchor in anchors}
+    order = [paragraphs[k].start for k, _ in anchors]
+    if order != sorted(order):
+        raise ExtractionError("The paragraphs in GeminiLive.instructions() were reordered; update "
+                              "the order in tools/behavior/orbit_prompt.py to match.")
+    if not re.search(r"append\(\s*settings\.personality\s*\)", body):
+        raise ExtractionError("instructions() no longer appends settings.personality right after the name")
+    m = re.search(r'ofPattern\("([^"]+)"', body)
+    if not m:
+        raise ExtractionError("Couldn't find the date format in instructions()")
+    if m.group(1) != "EEEE d MMMM yyyy, h:mm a (zzzz)":
+        raise ExtractionError(f"The date format in instructions() changed to {m.group(1)!r}; "
+                              "update orbit_prompt.date_text() to match")
+
+    # How the app answers a look (lookAndAnswer): photo caption, the result, the no-neck extra
+    look_fn = function_body(live, r"private fun lookAndAnswer\(", "GeminiLive.lookAndAnswer()")
+    look_texts = {
+        "where_tilting": find_chain(look_fn, "with your head tilted down", "the tilting photo wording").render(),
+        "where_no_neck": find_chain(look_fn, "you have no neck to tilt down", "the no-neck photo wording").render(),
+        "where_ahead": find_chain(look_fn, "straight ahead, at them", "the looking-ahead wording").render(),
+        "caption": find_chain(look_fn, "This is the photo you just took with your camera", "the photo caption"),
+        "result": find_chain(look_fn, "is in the conversation just above. $PHOTO_RULES", "the look result"),
+        "no_neck_extra": find_chain(look_fn, "If their desk isn't in the photo", "the no-neck extra").render(),
+    }
+
+    express_tool = _express_tool(live, expressions)
+    look_tool = _look_tool(live)
+    return OrbitSource(model, voice, constants, personalities, default_personality, expressions,
+                       paragraphs, look_texts, express_tool, look_tool)
+
+
+def _express_tool(live: str, expressions: list) -> dict:
+    body = function_body(live, r"private fun expressTool\(\)", "GeminiLive.expressTool()")
+    if '.put("name", "express")' not in body:
+        raise ExtractionError("expressTool() no longer declares a tool called express")
+    description = find_chain(body, "Show a feeling or gesture", "the express tool's description").render()
+    if "JSONArray(EXPRESSIONS)" not in body or '"required", JSONArray().put("expression")' not in body:
+        raise ExtractionError("expressTool()'s parameters changed shape; update _express_tool()")
+    tool = {
+        "name": "express",
+        "description": description,
+        "parameters": {
+            "type": "object",
+            "properties": {"expression": {"type": "string", "enum": list(expressions)}},
+            "required": ["expression"],
+        },
+    }
+    if '.put("behavior", "NON_BLOCKING")' in body:
+        tool["behavior"] = "NON_BLOCKING"
+    return tool
+
+
+def _look_tool(live: str) -> dict:
+    start = live.find('.put("name", "look")')
+    if start < 0:
+        raise ExtractionError("setupMessage() no longer declares a tool called look")
+    # the declaration runs until the next tool is added
+    stop = live.find("functions.put(", start)
+    block = live[start:stop if stop > 0 else len(live)]
+    description = find_chain(block, "Take one photo with your camera", "the look tool's description").render()
+    where = find_chain(block, '"ahead" (default)', "the look tool's where description").render()
+    m = re.search(r'"where"\s*,\s*JSONObject\(\)\s*\.put\("type",\s*"string"\)\s*'
+                  r'\.put\("enum",\s*JSONArray\(\)((?:\.put\("[^"]+"\))+)\)', block)
+    if not m:
+        raise ExtractionError("The look tool's where parameter changed shape; update _look_tool()")
+    enum = re.findall(r'\.put\("([^"]+)"\)', m.group(1))
+    tool = {
+        "name": "look",
+        "description": description,
+        "parameters": {
+            "type": "object",
+            "properties": {"where": {"type": "string", "enum": enum, "description": where}},
+        },
+    }
+    if '"behavior"' in block:
+        raise ExtractionError("The look tool now has a behavior setting; update _look_tool() to copy it")
+    return tool
+
+
+# ----------------------------------------------------------------------------------------------
+# Assembling what the app sends
+# ----------------------------------------------------------------------------------------------
+
+def date_text(now: Optional[datetime] = None) -> str:
+    """Kotlin's "EEEE d MMMM yyyy, h:mm a (zzzz)" in English, e.g.
+    "Thursday 12 November 2026, 7:23 AM (Coordinated Universal Time)"."""
+    now = now or datetime.now().astimezone()
+    zone = now.tzname() or "Coordinated Universal Time"
+    if zone in ("UTC", "GMT"):
+        zone = "Coordinated Universal Time"
+    hour = now.hour % 12 or 12
+    return f"{now:%A} {now.day} {now:%B %Y}, {hour}:{now:%M} {'AM' if now.hour < 12 else 'PM'} ({zone})"
+
+
+@dataclass
+class Options:
+    """App settings the bench copies. Defaults match a fresh install."""
+    name: str = "Orbit"
+    personality: Optional[str] = None   # None = DEFAULT_PERSONALITY
+    woken_by_name: bool = False         # started by its name (no greeting)
+    expressions: bool = True
+    vision: bool = True
+    natural: bool = True                # enableAffectiveDialog + proactiveAudio ("natural talk")
+    search: bool = False                # the app adds googleSearch when web search is on
+    voice: Optional[str] = None         # None = the app's default voice
+    now: Optional[datetime] = None
+
+
+def instructions(src: OrbitSource, opts: Options = Options()) -> str:
+    p = src.paragraphs
+    values = {
+        "settings.companionName": opts.name,
+        "TRUTHFUL": src.constants["TRUTHFUL"],
+        "LANGUAGE_RULE": src.constants["LANGUAGE_RULE"],
+        "QUIET_RULES": src.constants["QUIET_RULES"],
+        "now": date_text(opts.now),
+    }
+    out = [p["name"].render(values), p["nicknames"].render(values),
+           opts.personality or src.default_personality, p["truthful"].render(values)]
+    if opts.woken_by_name:
+        out.append(p["woken"].render(values))
+    out += [p["language"].render(values), p["quiet"].render(values), p["date"].render(values)]
+    if opts.expressions:
+        out.append(p["expressions"].render(values))
+    out.append(p["tools_silent"].render(values))
+    if opts.vision:
+        out.append(p["vision"].render(values))
+    return "".join(out)
+
+
+def function_declarations(src: OrbitSource, opts: Options = Options()) -> list:
+    tools = []
+    if opts.expressions:
+        tools.append(json.loads(json.dumps(src.express_tool)))
+    if opts.vision:
+        tools.append(json.loads(json.dumps(src.look_tool)))
+    return tools
+
+
+def setup_message(src: OrbitSource, opts: Options = Options()) -> dict:
+    """The {"setup": ...} message, in the same shape as GeminiLive.setupMessage()."""
+    generation = {"responseModalities": ["AUDIO"]}
+    if opts.natural:
+        generation["enableAffectiveDialog"] = True
+    generation["speechConfig"] = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": opts.voice or src.voice}}}
+    setup = {
+        "model": f"models/{src.model}",
+        "contextWindowCompression": {"slidingWindow": {}},
+        "sessionResumption": {},
+        "generationConfig": generation,
+        "systemInstruction": {"parts": [{"text": instructions(src, opts)}]},
+    }
+    if opts.natural:
+        setup["proactivity"] = {"proactiveAudio": True}
+    tools = []
+    functions = function_declarations(src, opts)
+    if functions:
+        tools.append({"functionDeclarations": functions})
+    if opts.search:
+        tools.append({"googleSearch": {}})
+    if tools:
+        setup["tools"] = tools
+    setup["outputAudioTranscription"] = {}
+    setup["inputAudioTranscription"] = {}
+    return {"setup": setup}
+
+
+def look_caption_and_result(src: OrbitSource, mode: str = "no_neck") -> tuple:
+    """What the app sends after a photo: (caption for the photo turn, the look tool's result).
+    mode: "no_neck" (look down without a neck: the photo is straight ahead), "tilting"
+    (with a neck), or "ahead"."""
+    where = {"no_neck": src.look_texts["where_no_neck"], "tilting": src.look_texts["where_tilting"],
+             "ahead": src.look_texts["where_ahead"]}[mode]
+    values = {"what": where, "PHOTO_RULES": src.constants["PHOTO_RULES"]}
+    caption = src.look_texts["caption"].render(values)
+    result = src.look_texts["result"].render(values)
+    if mode == "no_neck":
+        result += src.look_texts["no_neck_extra"]
+    # showPhoto() wraps the caption in brackets
+    return f"({caption})", result
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="Print the setup message the behaviour bench sends")
+    ap.add_argument("--woken", action="store_true", help="the woken-by-name variant")
+    ap.add_argument("--text", action="store_true", help="only the system instruction, as plain text")
+    a = ap.parse_args()
+    s = load()
+    o = Options(woken_by_name=a.woken)
+    if a.text:
+        print(instructions(s, o))
+    else:
+        print(json.dumps(setup_message(s, o), indent=2, ensure_ascii=False))
