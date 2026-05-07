@@ -106,3 +106,102 @@ def silence(seconds: float, level: float = 30.0, seed: int = 1) -> bytes:
 
 
 def babble(seconds: float = 2.0, seed: int = 7, peak: float = 6000.0) -> bytes:
+    """Mumbling: a few voice-like hums with a syllable rhythm, muffled, with no real words."""
+    rng = random.Random(seed)
+    n = int(seconds * SAMPLE_RATE)
+    out = [0.0] * n
+    for voice in range(3):
+        f0 = rng.uniform(100, 210)
+        phase = 0.0
+        # syllables: random lengths with short gaps
+        envelope, t = [0.0] * n, 0
+        while t < n:
+            length = int(rng.uniform(0.12, 0.3) * SAMPLE_RATE)
+            gap = int(rng.uniform(0.02, 0.15) * SAMPLE_RATE)
+            for k in range(min(length, n - t)):
+                envelope[t + k] = math.sin(math.pi * k / length) ** 2
+            t += length + gap
+        harmonics = [rng.uniform(0.2, 1.0) / (h ** 0.8) for h in range(1, 7)]
+        for i in range(n):
+            f = f0 * (1 + 0.08 * math.sin(2 * math.pi * 0.7 * i / SAMPLE_RATE + voice))
+            phase += 2 * math.pi * f / SAMPLE_RATE
+            if envelope[i]:
+                s = sum(a * math.sin((h + 1) * phase) for h, a in enumerate(harmonics))
+                out[i] += envelope[i] * s
+    # muffle (a short moving average) and add a little noise
+    smooth, acc, width = [0.0] * n, 0.0, 6
+    for i in range(n):
+        acc += out[i] - (out[i - width] if i >= width else 0.0)
+        smooth[i] = acc / width + rng.gauss(0, 0.02)
+    top = max(abs(v) for v in smooth) or 1.0
+    return _to_bytes(v / top * peak for v in smooth)
+
+
+def read_wav_16k(path: Path) -> bytes:
+    """Any 16-bit WAV, as 16 kHz mono 16-bit PCM (simple linear resampling)."""
+    with wave.open(str(path), "rb") as w:
+        rate, channels, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
+        frames = w.readframes(w.getnframes())
+    if width != 2:
+        raise ValueError(f"{path}: expected 16-bit audio, got {8 * width}-bit")
+    samples = struct.unpack(f"<{len(frames) // 2}h", frames)
+    if channels > 1:
+        samples = [sum(samples[i:i + channels]) / channels for i in range(0, len(samples), channels)]
+    if rate == SAMPLE_RATE:
+        return _to_bytes(samples)
+    n_out = int(len(samples) * SAMPLE_RATE / rate)
+    out = []
+    for j in range(n_out):
+        x = j * rate / SAMPLE_RATE
+        i = int(x)
+        a = samples[i]
+        b = samples[i + 1] if i + 1 < len(samples) else a
+        out.append(a + (b - a) * (x - i))
+    return _to_bytes(out)
+
+
+def espeak_available() -> bool:
+    return shutil.which("espeak-ng") is not None
+
+
+def espeak(text: str, voice: str = "es", speed: int = 160) -> bytes:
+    """Speech from espeak-ng, as 16 kHz mono PCM. Raises if espeak-ng isn't installed."""
+    exe = shutil.which("espeak-ng")
+    if not exe:
+        raise FileNotFoundError("espeak-ng isn't installed")
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "out.wav"
+        subprocess.run([exe, "-v", voice, "-s", str(speed), "-w", str(out), text],
+                       check=True, capture_output=True, timeout=60)
+        return read_wav_16k(out)
+
+
+def scale(pcm: bytes, gain: float) -> bytes:
+    a = array("h")
+    a.frombytes(pcm)
+    return _to_bytes(v * gain for v in a)
+
+
+def fit(pcm: bytes, seconds: float) -> bytes:
+    """Trims or pads (with room tone) to exactly this long."""
+    want = int(seconds * SAMPLE_RATE) * 2
+    if len(pcm) >= want:
+        return pcm[:want]
+    return pcm + silence((want - len(pcm)) / 2 / SAMPLE_RATE)
+
+
+SPANISH_BACKGROUND = ("Oye, ¿has visto mis llaves? Creo que las dejé en la cocina, "
+                      "al lado de la ventana.")
+
+
+def background_spanish(seconds: float = 4.0) -> tuple:
+    """Someone in the room talking Spanish, not to Orbit: (pcm, how it was made)."""
+    if espeak_available():
+        speech = espeak(SPANISH_BACKGROUND, "es", speed=220)
+        # quieter than someone talking straight at the phone: they're across the room
+        return fit(scale(speech, 0.45), seconds), "espeak-ng Spanish"
+    return babble(seconds, seed=11, peak=5000.0), "synthetic babble (espeak-ng not installed)"
+
+
+def duration(pcm: bytes) -> float:
+    return len(pcm) / 2 / SAMPLE_RATE
