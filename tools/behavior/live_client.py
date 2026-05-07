@@ -171,3 +171,136 @@ class LiveSession:
             await self._ws.send(json.dumps(obj))
         except ConnectionClosed as e:
             raise LiveError(f"The connection closed while sending {note}: {self.close_reason or e}") from e
+
+    async def say(self, text: str):
+        """A typed message as if spoken (GeminiLive.say(): used for the arrival greeting)."""
+        turn = {"role": "user", "parts": [{"text": text}]}
+        await self._send({"clientContent": {"turns": [turn], "turnComplete": True}}, f"text: {text[:60]}")
+
+    async def show_photo(self, jpeg: bytes, caption: str):
+        """A photo turn (GeminiLive.showPhoto()): turnComplete false, sent before the tool answer.
+        `caption` is sent as is (the app wraps it in brackets)."""
+        turn = {"role": "user", "parts": [
+            {"text": caption},
+            {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}},
+        ]}
+        await self._send({"clientContent": {"turns": [turn], "turnComplete": False}},
+                         f"photo ({len(jpeg)} bytes): {caption[:50]}")
+
+    async def tool_response(self, call: dict, response: dict):
+        """One functionResponse (answerTools()/answerLook()), with the call's id when it had one."""
+        answer = {"name": call["name"], "response": response}
+        if call.get("id"):
+            answer["id"] = call["id"]
+        await self._send({"toolResponse": {"functionResponses": [answer]}},
+                         f"tool response {call['name']}: {json.dumps(response)[:60]}")
+
+    async def silent_ok(self, call: dict):
+        """How the app answers express and the other quick tools: result ok, SILENT."""
+        await self.tool_response(call, {"result": "ok", "scheduling": "SILENT"})
+
+    async def send_audio(self, pcm: bytes, pace: float = 1.0, note: str = "audio"):
+        """Streams 16 kHz mono 16-bit PCM in 50 ms chunks (GeminiLive.sendAudio()). pace=1 sends
+        in real time like a microphone; 0 sends as fast as possible (for the mock)."""
+        self.sent.append((round(self._now(), 2), f"{note}: {len(pcm) / (SAMPLE_RATE * 2):.1f} s"))
+        start = time.monotonic()
+        for n, i in enumerate(range(0, len(pcm), CHUNK_BYTES)):
+            chunk = pcm[i:i + CHUNK_BYTES]
+            msg = {"realtimeInput": {"audio": {"mimeType": f"audio/pcm;rate={SAMPLE_RATE}",
+                                               "data": base64.b64encode(chunk).decode("ascii")}}}
+            try:
+                await self._ws.send(json.dumps(msg))
+            except ConnectionClosed as e:
+                raise LiveError(f"The connection closed while streaming audio: {self.close_reason or e}") from e
+            if pace > 0:
+                due = start + (n + 1) * CHUNK_MS / 1000 / pace
+                delay = due - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            else:
+                await asyncio.sleep(0)
+
+    # ----- receiving -----
+
+    async def next_event(self, timeout: float) -> Optional[Event]:
+        try:
+            return await asyncio.wait_for(self._queue.get(), timeout=max(0.0, timeout))
+        except asyncio.TimeoutError:
+            return None
+
+    async def wait_for(self, kind: str, timeout: float) -> Optional[Event]:
+        deadline = time.monotonic() + timeout
+        while True:
+            ev = await self.next_event(deadline - time.monotonic())
+            if ev is None or ev.kind == kind:
+                return ev
+            if ev.kind == "closed":
+                return None
+
+    async def run(self, on_tool: Optional[ToolHandler] = None, timeout: float = 40.0,
+                  idle: float = 3.0, until_turn_complete: bool = True,
+                  background: Optional[Awaitable] = None,
+                  blocking_tools: frozenset = frozenset({"look"})) -> Exchange:
+        """Collects what arrives until the reply is over: a turnComplete, no tool call still being
+        answered, then `idle` seconds of nothing. With until_turn_complete=False it just listens
+        for `timeout` seconds (for checking that Orbit stays quiet). Tool calls are handed to
+        `on_tool` (default: answered "ok, SILENT" like the app's quick tools). `background` (e.g.
+        audio being streamed) runs alongside and is awaited before returning. A call to one of
+        `blocking_tools` means Gemini is waiting for an answer, so a reply (and another
+        turnComplete) is still to come; NON_BLOCKING ones like express don't."""
+        on_tool = on_tool or (lambda s, call: s.silent_ok(call))
+        ex = Exchange()
+        deadline = time.monotonic() + timeout
+        bg = asyncio.ensure_future(background) if background is not None else None
+        pending: set = set()
+        done = False
+        new_part = False
+        try:
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    ex.timed_out = until_turn_complete and not done
+                    break
+                wait = deadline - now
+                if until_turn_complete and done and not pending and (bg is None or bg.done()):
+                    wait = min(wait, idle)
+                ev = await self.next_event(wait)
+                for task in [t for t in pending if t.done()]:
+                    pending.discard(task)
+                    if task.exception():
+                        raise task.exception()
+                if ev is None:
+                    if until_turn_complete and done and not pending and (bg is None or bg.done()):
+                        break
+                    continue
+                if ev.kind == "output_text":
+                    if new_part and ex.output_text and not ex.output_text[-1].isspace():
+                        ex.output_text += " "  # a new reply (e.g. after a look): keep words apart
+                    new_part = False
+                    ex.output_text += ev.data
+                elif ev.kind == "input_text":
+                    ex.input_text += ev.data
+                elif ev.kind == "audio":
+                    ex.audio_bytes += ev.data
+                elif ev.kind == "turn_complete":
+                    ex.turn_completes += 1
+                    done = True
+                    new_part = True
+                elif ev.kind == "tool_call":
+                    new_part = True
+                    for call in ev.data:
+                        if call["name"] in blocking_tools:
+                            done = False  # Gemini waits for the answer, then carries on
+                        ex.tool_calls.append(call)
+                        pending.add(asyncio.ensure_future(on_tool(self, call)))
+                elif ev.kind == "closed":
+                    # mid-conversation: an error, not "Orbit stayed quiet"
+                    raise LiveError(f"Google closed the conversation: {ev.data}")
+            for task in pending:
+                await task
+            if bg is not None:
+                await bg
+        finally:
+            if bg is not None and not bg.done():
+                bg.cancel()
+        return ex
