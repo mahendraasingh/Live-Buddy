@@ -68,3 +68,77 @@ No Arduino Uno, Raspberry Pi or Bluetooth pairing needed.
    `Orbit neck ready.`
 2. Type `?` → it prints where both servos are.
 3. Type `M 160 90` → the head turns a bit one way. `M 110 90` → the other way.
+   `M 135 75` / `M 135 105` → tilts. `C` → back to center.
+4. Check nothing hits anything at the extremes: `M 45 90`, `M 225 90`, `M 135 45`,
+   `M 135 135`. If something would collide, narrow `PAN_MIN/MAX` and `TILT_MIN/MAX` at the
+   top of the sketch and upload again.
+
+If the ESP32 resets when the servos move (you see `Orbit neck ready.` again), the supply
+is sagging: check the capacitor, the shared ground, and that the supply gives enough amps.
+
+## Connecting the phone
+
+1. Neck powered, ESP32 running (no pairing in Android's Bluetooth menu; the app does it).
+2. In Orbit, long-press the eyes → **Device** → **Add a neck (optional)** → switch **Neck** on →
+   allow *Nearby devices*.
+3. The status should go *Looking for the neck… → Connecting… → Neck connected*.
+4. Tap **Hold straight ahead**, then move the two *Straight ahead* sliders until the phone
+   faces forward and level. Tap again to let go.
+5. Sit in front of it and move to one side. The head should turn **toward** you. If it turns
+   away (and keeps going), switch on **Flip turn**. Same for up/down with **Flip tilt**.
+6. Try the move buttons (Nod, Shake head, Happy, Sad, Curious, Look away).
+7. **Follow speed**, **Turn range** and the up/down limits tune how it moves.
+
+## Hanging upside down (GLaDOS mode)
+
+Orbit can hang from a shelf or the ceiling, head down, like GLaDOS. Set it up standing first
+(the steps above, including the flips), then:
+
+1. Settings → **Device** → switch on **GLaDOS mode**. The screen turns over so the eyes are the
+   right way up, the cameras follow, and the neck's turn and tilt swap to match. Your Flip turn
+   and Flip tilt settings stay as they are; don't change them.
+2. Hang it. Check **Look up** and **Look down** again: what it can reach may differ once it hangs.
+3. If it looks for your screen, run **Find my screen** again: hanging, it looks down first.
+
+Mount it with screws into something solid, add a second safety tether (a cord to a separate
+hook), and give the cable a loop so the plug never carries any weight. The servos hold the head
+against gravity all the time; a 5 V supply with spare current (2 A or more) keeps them steady.
+
+## How it behaves
+
+* The eyes lead, the head follows: small moves are just the eyes; once you're clearly off to
+  one side, the head turns to face you.
+* Nobody around: it looks about slowly every 6–15 s. Dozing: head low, drifting slowly.
+* Privacy sleep (double-tap / "goodnight"): head turns away and down, so it's clearly not
+  watching.
+* Thinking: glances up and to the side. Talking: a small bob with its voice.
+* Expressions: nod, shake head, perk up (happy), pull back (surprised), droop (sad), curious
+  tilt, look away.
+* After 3 s still, the turn servo relaxes to stop humming; the tilt servo keeps holding the
+  phone's weight (change `RELAX_TILT` in the sketch to try relaxing it too).
+* If the phone disconnects, the neck stays where it was and waits; the app reconnects by
+  itself every few seconds.
+
+## Updates over Bluetooth (firmware version 2 and later)
+
+Version 2 can be updated from the phone, so the USB cable and the BOOT button are only needed
+once more.
+
+**Once, with the USB cable:**
+1. In the Arduino IDE: **Tools → Partition Scheme → Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**.
+   (It leaves room for an update next to the running program. Always use this scheme from now on.)
+2. Upload `orbit_neck.ino` as before (hold BOOT if it sits on `Connecting…`). The Serial Monitor
+   should say `Orbit neck ready (firmware 2)`.
+
+**Putting the update file inside the app** (each time the firmware changes):
+1. Raise `FIRMWARE_VERSION` at the top of `orbit_neck.ino` (e.g. "2" → "3").
+2. **Sketch → Export Compiled Binary.** Arduino puts the file in the sketch's folder:
+   `orbit_neck\build\esp32.esp32.esp32\orbit_neck.ino.bin`.
+3. Copy it to `Companion2\app\src\main\assets\` (make the `assets` folder if it isn't there) and
+   rename it **`orbit_neck.bin`**.
+4. Build and run the app as usual.
+
+**Updating:** Orbit → Settings → Device → Neck shows "Neck firmware: version 2 · version 3 is ready
+to install". Tap **Update the neck** (about a minute). The neck checks the file, restarts into it
+(the head may jump to the middle), and reconnects by itself. If anything goes wrong it keeps its
+old version.
