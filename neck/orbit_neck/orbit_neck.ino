@@ -183,3 +183,196 @@ void handleCommand(String line) {
     relax(tilt);
   } else if (kind == '?') {
     Serial.printf("firmware %s | pan %.1f -> %.1f%s | tilt %.1f -> %.1f%s | %s\n", FIRMWARE_VERSION,
+                  pan.current, pan.target, pan.relaxed ? " (relaxed)" : "",
+                  tilt.current, tilt.target, tilt.relaxed ? " (relaxed)" : "",
+                  BLEDevice::getServer()->getConnectedCount() > 0 ? "phone connected" : "no phone");
+  }
+}
+
+class CommandCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *characteristic) override {
+    auto value = characteristic->getValue();  // String on 3.x, std::string on 2.x
+    portENTER_CRITICAL(&commandLock);
+    strncpy(latestCommand, value.c_str(), sizeof(latestCommand) - 1);
+    latestCommand[sizeof(latestCommand) - 1] = 0;
+    commandWaiting = true;
+    portEXIT_CRITICAL(&commandLock);
+  }
+};
+
+// ---------- Updates over Bluetooth ----------
+//
+// The phone writes to the update characteristic, each write starting with one byte:
+//   1 + size (4 bytes, little-endian)   start an update of this many bytes
+//   2 + data                            the next piece of the file
+//   3                                   finished: check it, and restart into it
+//   4                                   cancel
+// Reading the characteristic says how it's going ("receiving", "done", "error: ...").
+
+BLECharacteristic *updateCharacteristic = nullptr;
+volatile bool updating = false;
+volatile bool restartSoon = false;
+unsigned long restartAt = 0;
+size_t updateSize = 0;
+size_t updateWritten = 0;
+
+void setUpdateStatus(const String &text) {
+  if (updateCharacteristic) updateCharacteristic->setValue(text.c_str());
+  Serial.println("Update: " + text);
+}
+
+class UpdateCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *characteristic) override {
+    uint8_t *data = characteristic->getData();
+    size_t length = characteristic->getLength();
+    if (length == 0) return;
+    if (data[0] == 1 && length >= 5) {
+      updateSize = (size_t)data[1] | ((size_t)data[2] << 8) | ((size_t)data[3] << 16) | ((size_t)data[4] << 24);
+      updateWritten = 0;
+      if (Update.isRunning()) Update.abort();
+      updating = Update.begin(updateSize);
+      setUpdateStatus(updating ? "receiving" : "error: not enough room (check the partition scheme)");
+    } else if (data[0] == 2 && updating) {
+      size_t piece = length - 1;
+      if (Update.write(data + 1, piece) != piece) {
+        updating = false;
+        Update.abort();
+        setUpdateStatus("error: couldn't write the update");
+        return;
+      }
+      updateWritten += piece;
+    } else if (data[0] == 3 && updating) {
+      updating = false;
+      if (updateWritten == updateSize && Update.end(true)) {
+        setUpdateStatus("done");
+        restartAt = millis() + 1500;  // time for the phone to read "done"
+        restartSoon = true;
+      } else {
+        String why = Update.errorString();
+        Update.abort();
+        setUpdateStatus("error: " + why);
+      }
+    } else if (data[0] == 4) {
+      if (Update.isRunning()) Update.abort();
+      updating = false;
+      setUpdateStatus("cancelled");
+    }
+  }
+};
+
+class ConnectionCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *server) override {
+    Serial.println("Phone connected");
+    gentleUntil = millis() + GENTLE_MS;  // its first moves after (re)connecting are soft
+  }
+  void onDisconnect(BLEServer *server) override {
+    Serial.println("Phone disconnected; waiting for it to come back");
+    BLEDevice::startAdvertising();  // let the phone find us again
+  }
+};
+
+void setupBluetooth() {
+  BLEDevice::init(DEVICE_NAME);
+  BLEDevice::setMTU(517);  // big pieces, so updates are quick
+  BLEServer *server = BLEDevice::createServer();
+  server->setCallbacks(new ConnectionCallbacks());
+  BLEService *service = server->createService(SERVICE_UUID);
+  BLECharacteristic *command = service->createCharacteristic(
+      COMMAND_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  command->setCallbacks(new CommandCallbacks());
+  BLECharacteristic *version = service->createCharacteristic(VERSION_UUID, BLECharacteristic::PROPERTY_READ);
+  version->setValue(VERSION_TAG + strlen("ORBIT_NECK_VERSION="));
+  updateCharacteristic = service->createCharacteristic(
+      UPDATE_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_READ);
+  updateCharacteristic->setCallbacks(new UpdateCallbacks());
+  updateCharacteristic->setValue("idle");
+  service->start();
+
+  // The service goes in the advertisement (the phone looks for it); the name goes in the
+  // scan response, so both fit
+  BLEAdvertising *advertising = BLEDevice::getAdvertising();
+  BLEAdvertisementData advert;
+  advert.setFlags(0x06);  // general discoverable, Bluetooth LE only
+  advert.setCompleteServices(BLEUUID(SERVICE_UUID));
+  BLEAdvertisementData scanResponse;
+  scanResponse.setName(DEVICE_NAME);
+  advertising->setAdvertisementData(advert);
+  advertising->setScanResponseData(scanResponse);
+  BLEDevice::startAdvertising();
+}
+
+// ---------- Main ----------
+
+String serialLine;
+unsigned long lastStep = 0;
+
+// ---------- Remembering where it stood ----------
+// Saved in the ESP32's own memory when the head has been still for 2 seconds (and moved since
+// the last save), so after a power cut it starts where it actually is.
+Preferences memory;
+float savedPan = PAN_CENTER, savedTilt = TILT_CENTER;
+
+void savePoseWhenStill() {
+  unsigned long still = millis() - max(pan.lastMoved, tilt.lastMoved);
+  if (still < 2000) return;
+  if (fabs(pan.current - savedPan) < 1.0 && fabs(tilt.current - savedTilt) < 1.0) return;
+  savedPan = pan.current;
+  savedTilt = tilt.current;
+  memory.putFloat("pan", savedPan);
+  memory.putFloat("tilt", savedTilt);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pwmAttach(pan);
+  pwmAttach(tilt);
+  // Start where it last stood still (so it doesn't jump), then drift gently to the middle
+  memory.begin("orbit-neck", false);
+  savedPan = constrain(memory.getFloat("pan", PAN_CENTER), PAN_MIN, PAN_MAX);
+  savedTilt = constrain(memory.getFloat("tilt", TILT_CENTER), TILT_MIN, TILT_MAX);
+  pan.current = savedPan;
+  tilt.current = savedTilt;
+  gentleUntil = millis() + GENTLE_MS;
+  writeAngle(pan, pan.current);
+  writeAngle(tilt, tilt.current);
+  pan.lastMoved = tilt.lastMoved = millis();
+  setupBluetooth();
+  Serial.printf("Orbit neck ready (firmware %s). Type ? for status, or M 135 90 to move.\n", FIRMWARE_VERSION);
+}
+
+void loop() {
+  // An update has been received and checked: restart into it
+  if (restartSoon && millis() > restartAt) ESP.restart();
+
+  // A command from the phone (ignored while an update is coming in)
+  if (commandWaiting && !updating) {
+    char copy[64];
+    portENTER_CRITICAL(&commandLock);
+    strcpy(copy, latestCommand);
+    commandWaiting = false;
+    portEXIT_CRITICAL(&commandLock);
+    handleCommand(String(copy));
+  }
+
+  // A line typed in the Serial Monitor
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      handleCommand(serialLine);
+      serialLine = "";
+    } else if (serialLine.length() < 60) {
+      serialLine += c;
+    }
+  }
+
+  // Ease the servos along, 50 times a second
+  unsigned long now = millis();
+  if (now - lastStep >= 20) {
+    float dt = (now - lastStep) / 1000.0;
+    if (dt > 0.1) dt = 0.1;
+    lastStep = now;
+    stepServo(pan, dt);
+    stepServo(tilt, dt);
+    if (!updating) savePoseWhenStill();
+  }
+}
