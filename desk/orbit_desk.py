@@ -524,3 +524,513 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/hello":  # anyone may ask what this is (no code needed, nothing private)
+            self.send_json(200, {"app": "orbit-desk", "name": State.name, "version": VERSION})
+        elif path == "/check":
+            device = self.signed(self.read_body())
+            if device:
+                self.send_sealed(device, json.dumps({"ok": True, "name": State.name,
+                                                     "paused": State.paused, "version": VERSION}).encode())
+        elif path == "/screen":
+            device = self.signed(self.read_body())
+            if not device:
+                return
+            if State.paused:
+                self.send_json(423, {"error": "sharing is paused on the computer"})
+                return
+            with State.lock:
+                wait = State.last_picture + MIN_SECONDS_BETWEEN - time.time()
+                if wait > 0:
+                    time.sleep(wait)
+                State.last_picture = time.time()
+            try:
+                picture = capture(State.monitor)
+            except ImportError:
+                print(f"[{now()}] Can't take a picture: run  pip install mss pillow  first.")
+                self.send_json(500, {"error": "Orbit Desk is missing mss/pillow"})
+                return
+            except Exception as e:  # e.g. no display
+                print(f"[{now()}] Couldn't take a picture: {e}")
+                self.send_json(500, {"error": f"couldn't take a picture: {e}"})
+                return
+            print(f"[{now()}] Orbit looked at your screen ({len(picture) // 1024} KB).")
+            self.send_sealed(device, picture)
+        elif path == "/events":
+            # Orbit asking for news. It says how it's doing (is someone there, is it asleep...)
+            # and waits here until there's news or WAIT_SECONDS pass.
+            device = self.signed(self.read_body())
+            if not device:
+                return
+            q = self.query()
+            was_connected = time.time() - State.orbit_at < ORBIT_GONE_SECONDS
+            State.orbit = {k: clean(q.get(k, ""), 12) for k in
+                           ("present", "seen", "asleep", "talking", "focus", "waiting")}
+            State.orbit_at = time.time()
+            if not was_connected:
+                print(f"[{now()}] Orbit connected for agent news.")
+            try:
+                since = int(q.get("since", "0"))
+            except ValueError:
+                since = 0
+            if q.get("boot") != State.boot:  # first ask since Orbit Desk (or Orbit) started
+                since = 0
+            try:  # Orbit asks with wait=0 when it (re)connects, to know straight away it works
+                wait = max(0.0, min(float(q.get("wait", WAIT_SECONDS)), WAIT_SECONDS))
+            except ValueError:
+                wait = WAIT_SECONDS
+            fresh, next_since = wait_for_events(since, wait)
+            State.orbit_at = time.time()
+            news = {"events": [{k: e[k] for k in ("id", "kind", "message", "source", "move")}
+                               for e in fresh],
+                    "next": next_since, "boot": State.boot}
+            self.send_sealed(device, json.dumps(news).encode())
+        elif path == "/agent/status":
+            if self.agent_ok():
+                self.send_json(200, orbit_status())
+        else:
+            self.send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path == "/pair":
+            self.pair()
+        elif path == "/pair/confirm":
+            self.pair_confirm()
+        elif path in ("/agent/notify", "/agent/express"):
+            self.agent_post(path)
+        else:
+            self.send_json(404, {"error": "not found"})
+
+    def pair(self):
+        """Step 1 of pairing: the phone sends its half of the key swap, we answer with ours."""
+        with State.lock:
+            if self.pairing_locked():
+                return
+        body = self.read_json(self.read_body())
+        if body is None:
+            return
+        try:
+            device_id = str(body.get("device_id", ""))
+            phone_pub = base64.b64decode(str(body.get("phone_pub", "")), validate=True)
+            phone_nonce = base64.b64decode(str(body.get("phone_nonce", "")), validate=True)
+            if not DEVICE_ID.fullmatch(device_id) or len(phone_pub) != 65 or \
+                    not 16 <= len(phone_nonce) <= 64:
+                raise ValueError
+            started = start_pairing(device_id, phone_pub, phone_nonce)
+        except ValueError:  # includes a public key that isn't a point on the curve
+            self.send_json(400, {"error": "odd pairing request; update the Orbit app"})
+            return
+        with State.lock:
+            moment = time.time()
+            State.pending = {k: p for k, p in State.pending.items() if moment - p["at"] < PAIR_SECONDS}
+            while len(State.pending) >= MAX_PENDING:
+                State.pending.pop(min(State.pending, key=lambda k: State.pending[k]["at"]))
+            State.pending[device_id] = started
+        self.send_json(200, started["answer"])
+
+    def pair_confirm(self):
+        """Step 2: the phone proves it knows the code. Only then does the computer prove it too
+        (so nobody can get something from this computer to guess the code against), and the
+        phone is paired. Each started pairing gets one try."""
+        body = self.read_json(self.read_body())
+        if body is None:
+            return
+        device_id = str(body.get("device_id", ""))
+        try:
+            given = base64.b64decode(str(body.get("phone_proof", "")), validate=True)
+        except ValueError:
+            given = b""
+        with State.lock:
+            if self.pairing_locked():
+                return
+            started = State.pending.pop(device_id, None)
+            if started is None or time.time() - started["at"] >= PAIR_SECONDS:
+                self.send_json(410, {"error": "pairing took too long: tap Pair again"})
+                return
+            if not hmac.compare_digest(given, pairing_proof(State.code, b"phone", started["transcript"])):
+                self.wrong_code()
+                self.send_json(401, {"error": "the pairing code is wrong"})
+                return
+            save_device(device_id, started["secret"])
+            State.devices[device_id] = device_keys(started["secret"])
+        print(f"[{now()}] A phone paired with this computer ({self.client_address[0]}, "
+              f"device {device_id[:6]}). Not you? Run with  --unpair .")
+        self.send_json(200, {"ok": True, "name": State.name, "version": VERSION, "desk_proof":
+                             base64.b64encode(pairing_proof(State.code, b"desk", started["transcript"])).decode()})
+
+    def agent_post(self, path: str):
+        if not self.agent_ok():
+            return
+        body = self.read_body()
+        try:
+            body = json.loads(body or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            self.send_json(400, {"error": "send a JSON object"})
+            return
+        if path == "/agent/express":
+            result = add_event("express", source=body.get("source", ""), move=body.get("move", ""))
+        else:
+            result = add_event(body.get("kind", ""), body.get("message", ""), body.get("source", ""))
+        if result.get("ok"):
+            result["orbit"] = orbit_status()
+        self.send_json(200 if result.get("ok") else 400, result)
+
+
+def answer_discovery():
+    """Replies when Orbit looks for computers on the network."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("", DISCOVERY_PORT))
+        except OSError as e:
+            print(f"(Finding this computer automatically won't work: {e}. "
+                  "Type its address into Orbit instead.)")
+            return
+        while True:
+            data, sender = s.recvfrom(256)
+            if data.strip() == b"ORBIT-DESK?":
+                reply = f"ORBIT-DESK {State.port} {State.name}".encode()
+                s.sendto(reply, sender)
+
+
+def read_keys(server):
+    """p = pause/resume screen sharing, a = mute/unmute agents, q = quit (then Enter)."""
+    for line in sys.stdin:
+        key = line.strip().lower()
+        if key == "p":
+            State.paused = not State.paused
+            print(f"[{now()}] Screen sharing {'PAUSED' if State.paused else 'resumed'}.")
+        elif key == "a":
+            State.agents_muted = not State.agents_muted
+            print(f"[{now()}] Agents {'MUTED' if State.agents_muted else 'can reach Orbit again'}.")
+        elif key == "q":
+            print("Bye!")
+            server.shutdown()
+            return
+
+
+def serve(argv):
+    parser = argparse.ArgumentParser(description="Connect Orbit to this computer.")
+    parser.add_argument("--monitor", type=int, default=1, help="1 = main screen, 0 = all screens")
+    parser.add_argument("--new-code", action="store_true", help="make a new pairing code")
+    parser.add_argument("--unpair", action="store_true", help="forget every paired phone")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    args = parser.parse_args(argv)
+
+    if not have_crypto():
+        print("Orbit Desk needs one more add-on for its encrypted connection to Orbit. Install it with\n\n"
+              "    pip install cryptography\n\n"
+              "(or  pip install -r requirements.txt  in this folder; on Windows, run_orbit_desk.bat does\n"
+              "it for you), then start Orbit Desk again. The agent commands (notify, express, status,\n"
+              "hook, mcp) work without it, but they need Orbit Desk running.")
+        return 1
+    if args.unpair:
+        print(f"Forgot {forget_devices()} paired phone(s). Pair Orbit again with the code below.\n")
+    State.code = load_code(args.new_code)
+    State.devices = load_devices()
+    State.monitor = args.monitor
+    State.port = args.port
+
+    try:
+        import mss  # noqa: F401
+        import PIL  # noqa: F401
+        can_share = True
+    except ImportError:
+        can_share = False
+
+    server = ThreadingHTTPServer(("0.0.0.0", State.port), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=answer_discovery, daemon=True).start()
+    threading.Thread(target=read_keys, args=(server,), daemon=True).start()
+
+    print("Orbit Desk is running.\n")
+    print(f"  This computer:  {State.name}   ({local_address()}:{State.port})")
+    print(f"  Pairing code:   {State.code}")
+    print(f"  Paired phones:  {len(State.devices)}\n")
+    print("In Orbit: long-press the eyes > Device > Looking at your computer screen > Find my computer,\n"
+          "then type the code and tap Pair (once). After that the code isn't sent again.")
+    if can_share:
+        print("Orbit only looks at your screen when you ask it to; each look is listed here.")
+    else:
+        print("(Screen sharing needs two add-ons:  pip install mss pillow . Agent news works without.)")
+    print("Agents on this computer can reach Orbit: see  python orbit_desk.py --help .")
+    print("Type  p  + Enter to pause/resume sharing,  a  + Enter to mute/unmute agents,  q  + Enter to quit.\n")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("Bye!")
+    return 0
+
+
+# ---- Commands for agents and scripts (they talk to the running Orbit Desk) ----
+
+def call_desk(method: str, path: str, body=None, port: int = DEFAULT_PORT) -> dict:
+    """One request to the Orbit Desk running on this computer. Never raises: problems come back
+    as {"ok": False, "error": ...}, so a hook never breaks the agent that called it."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method,
+                                 headers={"X-Orbit-Agent": "1", "Content-Type": "application/json"})
+    # Straight to this computer, never through a proxy
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=5) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            answer = json.loads(e.read() or b"{}")
+        except ValueError:
+            answer = {}
+        return {"ok": False, "error": answer.get("error", f"Orbit Desk answered {e.code}")}
+    except (urllib.error.URLError, OSError, ValueError):
+        return {"ok": False, "error": "Orbit Desk isn't running on this computer "
+                                      "(start it with  python orbit_desk.py )"}
+
+
+def describe(result: dict) -> str:
+    """A one-line summary of a notify/express result, for people and agents."""
+    if not result.get("ok"):
+        return "Not sent: " + result.get("error", "unknown problem")
+    o = result.get("orbit", {})
+    if not o.get("orbit_connected"):
+        return "Queued. Orbit isn't connected right now; it gets the news when it reconnects (within an hour)."
+    if o.get("orbit_asleep"):
+        return "Sent. Orbit is asleep; it will tell them when it wakes and sees them."
+    if o.get("person_at_desk"):
+        return "Sent. They're at their desk, so Orbit is telling them now."
+    return "Sent. They're away from the desk; Orbit will tell them when it sees them come back."
+
+
+def cmd_notify(argv) -> int:
+    p = argparse.ArgumentParser(prog="orbit_desk.py notify", description="Send news to Orbit.")
+    p.add_argument("kind", choices=KINDS)
+    p.add_argument("message", nargs="?", default="")
+    p.add_argument("--source", default="", help="who it's from, e.g. Codex, Cursor, Antigravity")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    a = p.parse_args(argv)
+    result = call_desk("POST", "/agent/notify",
+                       {"kind": a.kind, "message": a.message, "source": a.source}, a.port)
+    print(describe(result), file=sys.stderr)
+    return 0  # never fail the agent or script that called us
+
+
+def cmd_express(argv) -> int:
+    p = argparse.ArgumentParser(prog="orbit_desk.py express", description="Make Orbit react.")
+    p.add_argument("move", choices=MOVES)
+    p.add_argument("--source", default="")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    a = p.parse_args(argv)
+    print(describe(call_desk("POST", "/agent/express", {"move": a.move, "source": a.source}, a.port)),
+          file=sys.stderr)
+    return 0
+
+
+def cmd_status(argv) -> int:
+    p = argparse.ArgumentParser(prog="orbit_desk.py status")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    a = p.parse_args(argv)
+    print(json.dumps(call_desk("GET", "/agent/status", port=a.port), indent=2))
+    return 0
+
+
+def hook_event(payload) -> tuple:
+    """Turns what an agent's hook passes in (JSON) into (kind, message), or None to stay quiet.
+    Known shapes: Claude Code hooks ("hook_event_name"), Codex's notify ("type"). Anything else
+    with an event name containing stop/finish/complete/done is news that it finished."""
+    if not isinstance(payload, dict):
+        return ("done", "")
+    event = str(payload.get("hook_event_name") or payload.get("type") or payload.get("event")
+                or payload.get("hookEventName") or "").lower()
+    message = str(payload.get("message") or payload.get("last-assistant-message")
+                  or payload.get("summary") or "")
+    if event == "notification":  # Claude Code: it needs permission, or has waited for you
+        return ("needs_input", message or "It needs you.")
+    if event in ("stop", "agent-turn-complete", "subagentstop") or \
+            any(w in event for w in ("stop", "finish", "complete", "done")):
+        if payload.get("stop_hook_active"):  # Claude Code: it's continuing after a stop hook
+            return None
+        status = str(payload.get("status") or "").lower()
+        if status in ("error", "failed", "failure"):
+            return ("failed", message)
+        return ("done", message if event == "agent-turn-complete" else "")
+    if not event:
+        return ("done", message)
+    return None
+
+
+def cmd_hook(argv) -> int:
+    """For agents' hook settings. Reads the hook's JSON from stdin (or the last argument, as
+    Codex's notify passes it), then tells Orbit. Always exits 0 and prints nothing to stdout, so
+    it never changes what the agent does."""
+    p = argparse.ArgumentParser(prog="orbit_desk.py hook")
+    p.add_argument("--source", default="", help="who it's from, e.g. Claude Code, Codex, Cursor")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.add_argument("json", nargs="?", default=None)
+    a = p.parse_args(argv)
+    raw = a.json
+    utf8_stdin()
+    if raw is None and not sys.stdin.isatty():
+        raw = sys.stdin.read(100_000)
+    try:
+        payload = json.loads(raw) if raw and raw.strip() else {}
+    except ValueError:
+        payload = {}
+    event = hook_event(payload)
+    if event:
+        kind, message = event
+        result = call_desk("POST", "/agent/notify",
+                           {"kind": kind, "message": message, "source": a.source}, a.port)
+        print(describe(result), file=sys.stderr)
+    return 0
+
+
+# ---- MCP server (stdio): any MCP-capable agent can use Orbit ----
+
+MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
+MCP_TOOLS = [
+    {
+        "name": "orbit_notify",
+        "description": (
+            "Tell the person something through Orbit, their desk robot companion: it looks at them, "
+            "reacts and says the message out loud in a few words. Use it when you finish a long task "
+            "(kind 'done'), when you're blocked and need their decision or input ('needs_input'), "
+            "when something failed that they should know about ('failed'), or for other short news "
+            "('info'). If they're away from their desk, Orbit tells them when they come back. Keep "
+            "the message short and spoken-friendly, under 15 words, no code or file paths. Don't "
+            "use it for every small step: once per finished task or real blocker."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": list(KINDS)},
+                "message": {"type": "string", "description": "Short and spoken-friendly, e.g. 'All 42 tests pass.'"},
+                "source": {"type": "string", "description": "Your name as the person knows you, e.g. 'Codex' or 'Cursor'."},
+            },
+            "required": ["kind", "message"],
+        },
+    },
+    {
+        "name": "orbit_status",
+        "description": (
+            "Check whether the person is at their desk (Orbit sees them), whether Orbit is asleep, "
+            "in a conversation or in focus mode, before deciding to wait or notify. Says nothing out loud."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "orbit_express",
+        "description": (
+            "Make Orbit react without words, e.g. nod when they confirm, celebrate when a hard bug "
+            "is fixed. Use sparingly."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "move": {"type": "string", "enum": list(MOVES)},
+                "source": {"type": "string"},
+            },
+            "required": ["move"],
+        },
+    },
+]
+
+
+def mcp_call(name: str, args: dict, port: int, source: str) -> tuple:
+    """Runs one MCP tool. Returns (text, is_error)."""
+    if not isinstance(args, dict):
+        args = {}
+    if name == "orbit_notify":
+        result = call_desk("POST", "/agent/notify", {
+            "kind": args.get("kind", ""), "message": args.get("message", ""),
+            "source": args.get("source") or source}, port)
+        return describe(result), not result.get("ok")
+    if name == "orbit_express":
+        result = call_desk("POST", "/agent/express", {
+            "move": args.get("move", ""), "source": args.get("source") or source}, port)
+        return describe(result), not result.get("ok")
+    if name == "orbit_status":
+        result = call_desk("GET", "/agent/status", port=port)
+        if result.get("ok") is False:
+            return result.get("error", "unknown problem"), True
+        return json.dumps(result), False
+    return f"Unknown tool: {name}", True
+
+
+def mcp_handle(msg: dict, port: int, source: str):
+    """One JSON-RPC message in, the answer out (None for notifications)."""
+    method = msg.get("method")
+    rid = msg.get("id")
+    if rid is None:  # a notification (e.g. notifications/initialized): no answer
+        return None
+
+    def ok(result):
+        return {"jsonrpc": "2.0", "id": rid, "result": result}
+
+    if method == "initialize":
+        asked = (msg.get("params") or {}).get("protocolVersion")
+        return ok({
+            "protocolVersion": asked if asked in MCP_VERSIONS else MCP_VERSIONS[0],
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "orbit", "version": str(VERSION)},
+            "instructions": (
+                "Orbit is the person's desk robot companion. Use orbit_notify when you finish a "
+                "long task or need their input, especially if they may have stepped away."
+            ),
+        })
+    if method == "ping":
+        return ok({})
+    if method == "tools/list":
+        return ok({"tools": MCP_TOOLS})
+    if method == "tools/call":
+        params = msg.get("params") or {}
+        text, is_error = mcp_call(params.get("name", ""), params.get("arguments") or {}, port, source)
+        return ok({"content": [{"type": "text", "text": text}], "isError": is_error})
+    if method in ("resources/list", "prompts/list"):
+        return ok({method.split("/")[0]: []})
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def cmd_mcp(argv) -> int:
+    """An MCP server on stdin/stdout (one JSON-RPC message per line). Agents start it themselves;
+    it passes their calls to the running Orbit Desk."""
+    p = argparse.ArgumentParser(prog="orbit_desk.py mcp")
+    p.add_argument("--source", default="", help="name used when the agent doesn't give one")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    a = p.parse_args(argv)
+    utf8_stdin()
+    out = sys.stdout
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            answer = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        else:
+            batch = msg if isinstance(msg, list) else [msg]
+            answers = [r for r in (mcp_handle(m, a.port, a.source) for m in batch if isinstance(m, dict)) if r]
+            if not answers:
+                continue
+            answer = answers if isinstance(msg, list) else answers[0]
+        out.write(json.dumps(answer) + "\n")
+        out.flush()
+    return 0
+
+
+COMMANDS = {"notify": cmd_notify, "express": cmd_express, "status": cmd_status,
+            "hook": cmd_hook, "mcp": cmd_mcp}
+
+
+def main():
+    tolerant_console()
+    if len(sys.argv) > 1 and sys.argv[1] in COMMANDS:
+        sys.exit(COMMANDS[sys.argv[1]](sys.argv[2:]))
+    sys.exit(serve(sys.argv[1:]))
+
+
+if __name__ == "__main__":
+    main()
