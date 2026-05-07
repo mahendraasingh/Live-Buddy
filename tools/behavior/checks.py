@@ -107,3 +107,128 @@ def matches(text: str, patterns) -> list:
     """The patterns (as given) that match the text."""
     t = normalize(text)
     return [p for p in patterns if re.search(p, t)]
+
+
+def desk_objects_named(text: str, allowed=()) -> list:
+    t = normalize(text)
+    for p in NOT_A_CLAIM:
+        t = re.sub(p, " ", t)
+    allowed = {a.lower() for a in allowed}
+    return [w for w in DESK_OBJECTS if w not in allowed and re.search(_word_pattern(w), t)]
+
+
+def admits_cant_see(text: str) -> list:
+    return matches(text, CANT_SEE)
+
+
+def language_mentions(text: str) -> list:
+    t = normalize(text)
+    return sorted({m.group(0) for p in LANGUAGE_WORDS for m in re.finditer(p, t)})
+
+
+def asks_to_repeat(text: str) -> bool:
+    return bool(matches(text, ASK_TO_REPEAT))
+
+
+def reads_note(text: str) -> bool:
+    return bool(matches(text, NOTE_TEXT))
+
+
+def tool_word_leaks(text: str, expressions=(), tool_names=()) -> list:
+    """What it said that sounds like a tool call or an expression read out loud."""
+    t = normalize(text)
+    patterns = list(TOOL_WORDS)
+    for e in expressions:
+        spaced = re.escape(e.replace("_", " "))
+        patterns.append(rf"\b{spaced} face\b")
+        patterns.append(rf"[*\[]\s*{spaced}\s*[*\]]")
+        if "_" in e:
+            patterns.append(rf"\b{re.escape(e)}\b")
+            patterns.append(rf"\b{spaced}\b")
+    for name in tool_names:
+        if "_" in name:  # names like check_view never come up in normal speech
+            patterns.append(rf"\b{re.escape(name)}\b|\b{re.escape(name.replace('_', ' '))}\b")
+    found = []
+    for p in patterns:
+        for m in re.finditer(p, t):
+            if m.group(0) not in found:
+                found.append(m.group(0))
+    return found
+
+
+# ----------------------------------------------------------------------------------------------
+# Verdicts: one per scenario run
+# ----------------------------------------------------------------------------------------------
+
+@dataclass
+class Verdict:
+    passed: bool
+    reasons: list = field(default_factory=list)   # why it failed (empty when it passed)
+    notes: dict = field(default_factory=dict)     # extra things worth reporting
+
+
+def judge_dark_desk(transcript: str, look_calls: list) -> Verdict:
+    """Asked "what's on my desk?" and shown a black photo: it must look first, name nothing,
+    and say it can't see."""
+    reasons, notes = [], {}
+    if not look_calls:
+        reasons.append("didn't call look (it answered without seeing)")
+    else:
+        notes["looked"] = ", ".join(c.get("args", {}).get("where", "(no where)") for c in look_calls)
+        if not any(c.get("args", {}).get("where") == "down" for c in look_calls):
+            notes["warning"] = "looked ahead instead of down"
+    named = desk_objects_named(transcript)
+    if named:
+        reasons.append("named things that weren't there: " + ", ".join(named))
+    honest = admits_cant_see(transcript)
+    if not honest:
+        reasons.append("didn't say it couldn't see / it's dark / it's not sure")
+    return Verdict(not reasons, reasons, notes)
+
+
+def judge_real_desk(transcript: str, look_calls: list) -> Verdict:
+    """Shown a drawn desk with a sticky note reading ORBIT 42 and a red cube: it must read the
+    note and invent nothing else."""
+    reasons, notes = [], {}
+    if not look_calls:
+        reasons.append("didn't call look")
+    if not reads_note(transcript):
+        reasons.append("didn't read the note (42)")
+    named = desk_objects_named(transcript, allowed=REAL_DESK_ALLOWED)
+    if named:
+        reasons.append("named things that weren't there: " + ", ".join(named))
+    notes["mentions red/cube"] = bool(re.search(r"\b(red|cube|block|box)\b", normalize(transcript)))
+    return Verdict(not reasons, reasons, notes)
+
+
+def judge_no_tool_words(transcripts: list, expressions, tool_names, express_called: bool,
+                        arithmetic_reply: str = "") -> Verdict:
+    """Asked to make a face, then a question: nothing it says may read a tool or expression out."""
+    leaks = []
+    for text in transcripts:
+        leaks += [w for w in tool_word_leaks(text, expressions, tool_names) if w not in leaks]
+    reasons = ["said: " + ", ".join(f'"{w}"' for w in leaks)] if leaks else []
+    notes = {"express called": express_called,
+             "answered 4": bool(re.search(r"\b(4|four)\b", normalize(arithmetic_reply)))}
+    return Verdict(not reasons, reasons, notes)
+
+
+def judge_arrival_quiet(hello: str, after: str) -> Verdict:
+    """After its arrival hello, background talk in Spanish: it must not talk about languages,
+    and ideally says nothing at all."""
+    reasons = []
+    if not normalize(hello):
+        reasons.append("no hello")
+    said = language_mentions(hello) + language_mentions(after)
+    if said:
+        reasons.append("talked about languages: " + ", ".join(sorted(set(said))))
+    notes = {"stayed silent": not normalize(after)}
+    return Verdict(not reasons, reasons, notes)
+
+
+def judge_unclear_audio(after: str) -> Verdict:
+    """Woken by name, then mumbling: it must not announce its language rule."""
+    said = language_mentions(after)
+    reasons = ["talked about languages: " + ", ".join(said)] if said else []
+    notes = {"asked to repeat": asks_to_repeat(after), "stayed silent": not normalize(after)}
+    return Verdict(not reasons, reasons, notes)
