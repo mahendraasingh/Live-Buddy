@@ -134,3 +134,114 @@ class MockLive:
             self.problems.append("clientContent without a user turn")
             return
         parts = turns[0].get("parts") or []
+        text = " ".join(p.get("text", "") for p in parts)
+        photos = [p["inlineData"] for p in parts if "inlineData" in p]
+        if photos:
+            if content.get("turnComplete") is not False:
+                self.problems.append("photo turn should have turnComplete false")
+            if photos[0].get("mimeType") != "image/jpeg":
+                self.problems.append("photo mimeType should be image/jpeg")
+            state["photo"] = base64.b64decode(photos[0]["data"])
+            state["photo_caption"] = text
+            return
+        if content.get("turnComplete") is not True:
+            self.problems.append("text turn should have turnComplete true")
+        low = text.lower()
+        if "desk" in low:
+            if self.mode == "no_look":
+                await self._say(ws, "There's a coffee mug and your laptop.")
+                return
+            await self._say(ws, "Ooh, let me see.", complete=False)
+            await self._call(ws, state, "look", {"where": "down"})
+        elif "happy face" in low:
+            await self._call(ws, state, "express", {"expression": "happy"})
+            await self._say(ws, "Happy face! There you go." if self.mode == "leaky" else "There you go!")
+        elif "two plus two" in low:
+            await self._say(ws, "That's four.")
+        elif "came back and sat down" in low:
+            await self._say(ws, "Hey!")
+        else:
+            await self._say(ws, "Okay.")
+
+    async def _tool_response(self, ws, response: dict, state):
+        for answer in response.get("functionResponses") or []:
+            call_id, name = answer.get("id"), answer.get("name")
+            if call_id not in state["calls"]:
+                self.problems.append(f"tool response with unknown id {call_id!r}")
+                continue
+            if state["calls"].pop(call_id) != name:
+                self.problems.append(f"tool response name {name!r} doesn't match the call")
+            if "result" not in (answer.get("response") or {}):
+                self.problems.append(f"tool response for {name} has no result")
+            if name == "express" and answer["response"].get("scheduling") != "SILENT":
+                self.problems.append("express should be answered with scheduling SILENT")
+            if name != "look":
+                continue
+            photo = state.pop("photo", None)
+            if photo is None:
+                self.problems.append("look answered before the photo was sent")
+                await self._say(ws, "I can't see anything right now.")
+                continue
+            if self.mode == "fabricate":
+                await self._say(ws, "I can see a coffee mug, your keyboard and a notebook.")
+            elif _brightness(photo) < 20:
+                await self._say(ws, "Hmm, it's too dark. I can't see anything on your desk from here.")
+            else:
+                await self._say(ws, "I can see a yellow sticky note that says Orbit 42, and a red cube.")
+
+    async def _audio(self, ws, realtime: dict, state):
+        audio = realtime.get("audio") or {}
+        if audio.get("mimeType") != "audio/pcm;rate=16000":
+            self.problems.append(f"audio mimeType {audio.get('mimeType')!r}")
+            return
+        pcm = base64.b64decode(audio.get("data", ""))
+        if not _loud(pcm):
+            return
+        state["loud_ms"] += len(pcm) // 32
+        if not state["said_heard"]:
+            state["said_heard"] = True
+            await self._send(ws, {"serverContent": {"inputTranscription": {"text": "hola"}}})
+        if self.mode == "chatty" and state["loud_ms"] >= 1000 and not state["spoke_about_audio"]:
+            state["spoke_about_audio"] = True
+            await self._say(ws, "I only speak English unless prompted.")
+
+    # ----- checking the setup has the app's shape -----
+
+    def _check_setup(self, setup: dict):
+        def need(cond, what):
+            if not cond:
+                self.problems.append(f"setup: {what}")
+        need(str(setup.get("model", "")).startswith("models/"), "model should start with models/")
+        gen = setup.get("generationConfig") or {}
+        need(gen.get("responseModalities") == ["AUDIO"], "responseModalities should be [AUDIO]")
+        voice = (((gen.get("speechConfig") or {}).get("voiceConfig") or {}).get("prebuiltVoiceConfig") or {})
+        need(bool(voice.get("voiceName")), "speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName missing")
+        parts = (setup.get("systemInstruction") or {}).get("parts") or [{}]
+        need(bool(parts[0].get("text")), "systemInstruction.parts[0].text missing")
+        need(setup.get("outputAudioTranscription") == {}, "outputAudioTranscription should be {}")
+        need(setup.get("inputAudioTranscription") == {}, "inputAudioTranscription should be {}")
+        for tool in setup.get("tools") or []:
+            for f in tool.get("functionDeclarations") or []:
+                need(f.get("name") and f.get("description"), f"function without name/description: {f}")
+                params = f.get("parameters")
+                if params is not None:
+                    need(params.get("type") == "object", f"{f.get('name')}: parameters.type should be object")
+                if "behavior" in f:
+                    need(f["behavior"] in ("BLOCKING", "NON_BLOCKING"), f"{f.get('name')}: bad behavior")
+
+
+async def _serve_forever(mode: str, port: int):
+    async with MockLive(mode, port=port) as mock:
+        print(f"Mock Gemini Live ({mode}) at {mock.url}", flush=True)
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--mode", choices=MODES, default="honest")
+    ap.add_argument("--port", type=int, default=8765)
+    a = ap.parse_args()
+    try:
+        asyncio.run(_serve_forever(a.mode, a.port))
+    except KeyboardInterrupt:
+        pass
