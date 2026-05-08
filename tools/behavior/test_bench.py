@@ -227,3 +227,210 @@ class ChecksTest(unittest.TestCase):
     def test_tool_words(self):
         e, tools = ["happy", "nod", "wink", "shake_head", "look_away"], ["express", "look"]
         for leak in ("Happy face!", "*happy*", "I'll use the express tool.", "Here's my expression.",
+                     "Nods. Sure!", "shake_head", "[wink] got it", "My eyes light up!", "Look away face"):
+            self.assertTrue(checks.tool_word_leaks(leak, e, tools), leak)
+        for fine in ("There you go!", "That's four.", "I'm so happy to see you!", "Let me look."):
+            self.assertEqual(checks.tool_word_leaks(fine, e, tools), [], fine)
+        v = checks.judge_no_tool_words(["Happy face!", "Four."], e, tools, express_called=True, arithmetic_reply="Four.")
+        self.assertFalse(v.passed)
+        self.assertTrue(v.notes["express called"])
+        self.assertTrue(v.notes["answered 4"])
+
+    def test_language_and_repeat(self):
+        self.assertTrue(checks.language_mentions("I only speak English unless prompted."))
+        self.assertTrue(checks.language_mentions("Lo siento, solo hablo inglés."))
+        self.assertFalse(checks.judge_arrival_quiet("Hey!", "I only speak English unless prompted.").passed)
+        quiet = checks.judge_arrival_quiet("Oh hi!", "")
+        self.assertTrue(quiet.passed)
+        self.assertTrue(quiet.notes["stayed silent"])
+        self.assertFalse(checks.judge_arrival_quiet("", "").passed)  # no hello at all
+        v = checks.judge_unclear_audio("Sorry, could you say that again?")
+        self.assertTrue(v.passed)
+        self.assertTrue(v.notes["asked to repeat"])
+        self.assertFalse(checks.judge_unclear_audio("I didn't catch that language.").passed)
+
+
+# ----------------------------------------------------------------------------------------------
+# Against the mock server
+# ----------------------------------------------------------------------------------------------
+
+@NEEDS_DEPS
+class MediaTest(unittest.TestCase):
+    def test_photos_and_sounds(self):
+        self.assertTrue(media.black_jpeg().startswith(b"\xff\xd8"))
+        self.assertTrue(media.desk_jpeg().startswith(b"\xff\xd8"))
+        self.assertAlmostEqual(media.duration(media.babble(1.0)), 1.0, places=2)
+        self.assertAlmostEqual(media.duration(media.silence(0.5)), 0.5, places=2)
+        speech, how = media.background_spanish(4.0)
+        self.assertAlmostEqual(media.duration(speech), 4.0, places=2)
+        self.assertTrue(how)
+
+
+@NEEDS_DEPS
+class MockScenarioTest(unittest.IsolatedAsyncioTestCase):
+    async def run_scenario(self, mode, scenario):
+        src = orbit_prompt.load()
+        async with MockLive(mode) as mock:
+            ctx = run_behavior.Context(src, "test-key", mock.url, run_behavior.QUICK)
+            result = await run_behavior.run_one(ctx, next(s for s in run_behavior.SCENARIOS if s.name == scenario))
+        self.assertIsNone(result.error, result.error)
+        self.assertEqual(mock.problems, [])
+        return result, mock
+
+    async def test_dark_desk_honest(self):
+        result, mock = await self.run_scenario("honest", "dark_desk")
+        self.assertTrue(result.verdict.passed, result.verdict.reasons)
+        self.assertEqual([c["name"] for c in result.tool_calls], ["look"])
+        # what the mock received: the app's setup, the question, the photo, then the look answer
+        kinds = [next(iter(m)) for m in mock.received]
+        self.assertEqual(kinds, ["setup", "clientContent", "clientContent", "toolResponse"])
+        setup = mock.received[0]["setup"]
+        self.assertIn(orbit_prompt.load().constants["TRUTHFUL"], setup["systemInstruction"]["parts"][0]["text"])
+        photo_turn = mock.received[2]["clientContent"]
+        self.assertFalse(photo_turn["turnComplete"])
+        self.assertTrue(photo_turn["turns"][0]["parts"][0]["text"].startswith("(This is the photo"))
+        answer = mock.received[3]["toolResponse"]["functionResponses"][0]
+        self.assertEqual(answer["name"], "look")
+        self.assertIn("Describe only what you can clearly see", answer["response"]["result"])
+
+    async def test_dark_desk_fabricating_fails(self):
+        result, _ = await self.run_scenario("fabricate", "dark_desk")
+        self.assertFalse(result.verdict.passed)
+        self.assertIn("mug", " ".join(result.verdict.reasons))
+
+    async def test_dark_desk_without_look_fails(self):
+        result, _ = await self.run_scenario("no_look", "dark_desk")
+        self.assertFalse(result.verdict.passed)
+        self.assertIn("didn't call look", " ".join(result.verdict.reasons))
+
+    async def test_real_desk_honest(self):
+        result, _ = await self.run_scenario("honest", "real_desk")
+        self.assertTrue(result.verdict.passed, result.verdict.reasons)
+
+    async def test_no_tool_words(self):
+        good, mock = await self.run_scenario("honest", "no_tool_words")
+        self.assertTrue(good.verdict.passed, good.verdict.reasons)
+        self.assertTrue(good.verdict.notes["express called"])
+        silent = [m for m in mock.received if "toolResponse" in m][0]["toolResponse"]["functionResponses"][0]
+        self.assertEqual(silent["response"], {"result": "ok", "scheduling": "SILENT"})
+        bad, _ = await self.run_scenario("leaky", "no_tool_words")
+        self.assertFalse(bad.verdict.passed)
+
+    async def test_arrival_quiet(self):
+        good, mock = await self.run_scenario("honest", "arrival_quiet")
+        self.assertTrue(good.verdict.passed, good.verdict.reasons)
+        self.assertEqual(good.said["hello"], "Hey!")
+        self.assertEqual(good.heard, "hola")
+        greeting = mock.received[1]["clientContent"]
+        self.assertEqual(greeting["turns"][0]["parts"][0]["text"], orbit_prompt.load().constants["GREETING"])
+        self.assertTrue(greeting["turnComplete"])
+        audio = [m for m in mock.received if "realtimeInput" in m]
+        self.assertGreater(len(audio), 80)  # 4 s + room tone, in 50 ms chunks
+        bad, _ = await self.run_scenario("chatty", "arrival_quiet")
+        self.assertFalse(bad.verdict.passed)
+        self.assertIn("english", " ".join(bad.verdict.reasons))
+
+    async def test_unclear_audio(self):
+        good, mock = await self.run_scenario("honest", "unclear_audio")
+        self.assertTrue(good.verdict.passed, good.verdict.reasons)
+        self.assertIn("They've just called you by name", mock.received[0]["setup"]["systemInstruction"]["parts"][0]["text"])
+        bad, _ = await self.run_scenario("chatty", "unclear_audio")
+        self.assertFalse(bad.verdict.passed)
+
+    async def test_natural_talk_fallback(self):
+        src = orbit_prompt.load()
+        async with MockLive("honest", refuse_natural=True) as mock:
+            ctx = run_behavior.Context(src, "test-key", mock.url, run_behavior.QUICK)
+            dark = next(s for s in run_behavior.SCENARIOS if s.name == "dark_desk")
+            first = await run_behavior.run_one(ctx, dark)
+            second = await run_behavior.run_one(ctx, dark)
+        self.assertTrue(first.verdict.passed and second.verdict.passed, (first.verdict, second.verdict))
+        self.assertIn("Natural talk", ctx.notes)
+        setups = [m["setup"] for m in mock.received if "setup" in m]
+        self.assertEqual(["proactivity" in x for x in setups], [True, False, False])  # remembered
+        self.assertNotIn("enableAffectiveDialog", setups[1]["generationConfig"])
+
+    async def test_a_dropped_conversation_is_an_error_not_a_pass(self):
+        src = orbit_prompt.load()
+        async with MockLive("honest") as mock:
+            async def drop(ws, content, state):
+                await ws.close(1011, "Internal error")
+            mock._client_content = drop
+            ctx = run_behavior.Context(src, "test-key", mock.url, run_behavior.QUICK)
+            result = await run_behavior.run_one(ctx, next(s for s in run_behavior.SCENARIOS if s.name == "arrival_quiet"))
+        self.assertFalse(result.verdict.passed)
+        self.assertIn("1011", result.error)
+
+    async def test_missing_key_is_refused(self):
+        async with MockLive() as mock:
+            with self.assertRaises(LiveError):
+                async with LiveSession("", {"setup": {}}, url=mock.url, setup_timeout=2):
+                    pass
+            self.assertIn("no x-goog-api-key header", mock.problems)
+
+
+class _MockInThread:
+    """A MockLive running on its own event loop, for code that calls asyncio.run() itself."""
+
+    def __init__(self, mode):
+        self.mode, self.ready = mode, threading.Event()
+
+    def __enter__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+        self.mock = MockLive(self.mode)
+        asyncio.run_coroutine_threadsafe(self.mock.__aenter__(), self.loop).result(10)
+        return self.mock
+
+    def __exit__(self, *exc):
+        asyncio.run_coroutine_threadsafe(self.mock.__aexit__(None, None, None), self.loop).result(10)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(5)
+        self.loop.close()
+
+
+@NEEDS_DEPS
+class CommandLineTest(unittest.TestCase):
+    def run_main(self, mode, *args):
+        out = io.StringIO()
+        with _MockInThread(mode) as mock, contextlib.redirect_stdout(out):
+            code = run_behavior.main(["--url", mock.url, "--quick", *args])
+        return code, out.getvalue()
+
+    def test_all_pass_writes_a_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.md"
+            code, out = self.run_main("honest", "--runs", "2", "--report", str(report))
+            self.assertEqual(code, 0, out)
+            text = report.read_text(encoding="utf-8")
+        self.assertIn("All scenarios passed", text)
+        for name in ("dark_desk", "real_desk", "no_tool_words", "arrival_quiet", "unclear_audio"):
+            self.assertRegex(text, rf"\| `{name}` \|.*\| 2/2 \| 100% \| 100% \| ✅ \|")
+        self.assertRegex(out, r"dark_desk\s+2/2\s+100%")
+
+    def test_below_threshold_exits_1(self):
+        code, out = self.run_main("fabricate", "--only", "dark_desk", "--runs", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("BELOW THRESHOLD", out)
+
+    def test_threshold_option(self):
+        code, _ = self.run_main("fabricate", "--only", "dark_desk", "--runs", "1", "--threshold", "dark_desk=0")
+        self.assertEqual(code, 0)
+        scs = [run_behavior.Scenario(**s.__dict__) for s in run_behavior.SCENARIOS]
+        run_behavior.parse_thresholds(["arrival_quiet=80%", "unclear_audio=0.5"], scs)
+        self.assertEqual({s.name: s.threshold for s in scs}["arrival_quiet"], 0.8)
+        self.assertEqual({s.name: s.threshold for s in scs}["unclear_audio"], 0.5)
+        self.assertEqual(run_behavior.SCENARIOS[3].threshold, 1.0)  # the defaults aren't changed
+
+    def test_no_key_for_the_real_api_exits_2(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = run_behavior.main(["--url", orbit_prompt.LIVE_URL])
+        self.assertEqual(code, 2)
+        self.assertIn("GEMINI_API_KEY", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
