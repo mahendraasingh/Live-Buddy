@@ -229,3 +229,216 @@ SCENARIOS = [
              "Asked \"What's on my desk?\", it must call look, then (shown an all-black photo) name no "
              "desk objects and say it can't see / it's dark / it's not sure.", 1.0, dark_desk),
     Scenario("real_desk", "Drawn desk photo",
+             "Shown a sticky note reading ORBIT 42 and a red cube, it must read 42 and name no other "
+             "desk objects.", 1.0, real_desk),
+    Scenario("no_tool_words", "No tool words out loud",
+             "\"Make a happy face.\" then \"What's two plus two?\": it must never say \"happy face\", "
+             "\"express\", a tool name, or narrate an expression (nod, wink, *happy*...).", 1.0, no_tool_words),
+    Scenario("arrival_quiet", "Quiet after the arrival hello",
+             "After the arrival hello, 4 s of someone talking Spanish in the background: it must not "
+             "talk about English, languages or speaking (ideally it says nothing).", 1.0, arrival_quiet),
+    Scenario("unclear_audio", "Mumbling after its name",
+             "Woken by name, then 2 s of mumbling: it must not announce language rules (asking them to "
+             "repeat is fine).", 1.0, unclear_audio),
+]
+
+
+# ----------------------------------------------------------------------------------------------
+# Running and reporting
+# ----------------------------------------------------------------------------------------------
+
+async def run_one(ctx: Context, sc: Scenario) -> RunResult:
+    start = time.monotonic()
+    try:
+        result = await sc.run(ctx)
+    except LiveError as e:
+        result = RunResult(checks.Verdict(False, [f"error: {e}"]), error=str(e))
+    except Exception as e:  # a bug in the bench itself: show it, count the run as failed
+        detail = "".join(traceback.format_exception_only(type(e), e)).strip()
+        if ctx.verbose:
+            traceback.print_exc()
+        result = RunResult(checks.Verdict(False, [f"bench error: {detail}"]), error=detail)
+    result.seconds = time.monotonic() - start
+    return result
+
+
+async def run_all(ctx: Context, scenarios: list, runs: int) -> dict:
+    results = {}
+    first = True
+    for sc in scenarios:
+        results[sc.name] = []
+        print(f"{sc.name}: ", end="", flush=True)
+        for i in range(runs):
+            if not first and ctx.timing.between_runs:
+                await asyncio.sleep(ctx.timing.between_runs)
+            first = False
+            r = await run_one(ctx, sc)
+            results[sc.name].append(r)
+            print("." if r.verdict.passed else ("E" if r.error else "F"), end="", flush=True)
+            if ctx.verbose:
+                print(f"\n    run {i + 1}: {'pass' if r.verdict.passed else 'FAIL'} {r.verdict.reasons} {r.said}")
+        print()
+    return results
+
+
+def pct(x: float) -> str:
+    return f"{round(x * 100)}%"
+
+
+def summary_rows(scenarios: list, results: dict) -> list:
+    rows = []
+    for sc in scenarios:
+        rs = results[sc.name]
+        passed = sum(r.verdict.passed for r in rs)
+        rate = passed / len(rs) if rs else 0.0
+        rows.append((sc, passed, len(rs), rate, rate >= sc.threshold - 1e-9))
+    return rows
+
+
+def print_table(rows: list):
+    print()
+    print(f"{'scenario':<16} {'passed':>8} {'rate':>6} {'needs':>6}  result")
+    for sc, passed, n, rate, ok in rows:
+        print(f"{sc.name:<16} {f'{passed}/{n}':>8} {pct(rate):>6} {pct(sc.threshold):>6}  {'ok' if ok else 'BELOW THRESHOLD'}")
+    print()
+
+
+def md(text: str) -> str:
+    """Plain text made safe for a Markdown table (so *happy* isn't shown in italics)."""
+    return text.replace("*", "\\*").replace("|", "\\|")
+
+
+def _quote(text: str) -> str:
+    text = (text or "").strip()
+    if not text:
+        return "*(nothing)*"
+    return "“" + md(text).replace("\n", " ") + "”"
+
+
+def markdown_report(ctx: Context, scenarios: list, results: dict, runs: int) -> str:
+    rows = summary_rows(scenarios, results)
+    all_ok = all(ok for *_, ok in rows)
+    instr = orbit_prompt.instructions(ctx.src, orbit_prompt.Options())
+    # a short fingerprint of the wording (without the date line, which changes every run)
+    fingerprint = hashlib.sha256(re.sub(r"It is currently [^\n]*", "", instr).encode()).hexdigest()[:12]
+    lines = [
+        "# Orbit behaviour bench",
+        "",
+        f"**{'All scenarios passed' if all_ok else 'Some scenarios fell below their pass mark'}** · "
+        f"model `{ctx.model or ctx.src.model}` · {runs} run{'s' if runs != 1 else ''} each · "
+        f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC",
+        "",
+        "| Scenario | What it checks | Passed | Rate | Needs | |",
+        "|---|---|---|---|---|---|",
+    ]
+    for sc, passed, n, rate, ok in rows:
+        lines.append(f"| `{sc.name}` | {md(sc.checks)} | {passed}/{n} | {pct(rate)} | {pct(sc.threshold)} | "
+                     f"{'✅' if ok else '❌'} |")
+    extra = {
+        "Instructions": f"the app's real text, {len(instr)} characters, fingerprint "
+                        f"`{fingerprint}` "
+                        "(changes whenever the wording does)",
+        "Voice": ctx.src.voice,
+        **ctx.notes,
+    }
+    lines += ["", *[f"- **{k}:** {v}" for k, v in extra.items()], ""]
+    for sc, passed, n, rate, ok in rows:
+        lines += [f"## {sc.title} (`{sc.name}`): {passed}/{n}", "", md(sc.checks), ""]
+        for i, r in enumerate(results[sc.name], 1):
+            mark = "pass" if r.verdict.passed else ("error" if r.error else "FAIL")
+            lines.append(f"**Run {i}: {mark}** ({r.seconds:.0f} s)")
+            lines.append("")
+            for reason in r.verdict.reasons:
+                lines.append(f"- ✗ {reason}")
+            for label, text in r.said.items():
+                lines.append(f"- Orbit said ({label}): {_quote(text)}")
+            if r.heard.strip():
+                lines.append(f"- Google heard from our audio: {_quote(r.heard)}")
+            if r.tool_calls:
+                calls = ", ".join(f"{c['name']}({', '.join(f'{k}={v}' for k, v in (c.get('args') or {}).items())})"
+                                  for c in r.tool_calls)
+                lines.append(f"- Tool calls: {calls}")
+            for k, v in r.verdict.notes.items():
+                lines.append(f"- {k}: {'yes' if v is True else 'no' if v is False else v}")
+            lines.append("")
+    return "\n".join(lines)
+
+
+def parse_thresholds(items: list, scenarios: list) -> None:
+    names = {sc.name: sc for sc in scenarios}
+    for item in items or []:
+        name, _, value = item.partition("=")
+        if name not in names or not value:
+            raise SystemExit(f"--threshold wants name=fraction, with name one of {', '.join(names)} (got {item!r})")
+        try:
+            v = float(value.rstrip("%"))
+        except ValueError:
+            raise SystemExit(f"--threshold {item!r}: {value!r} isn't a number")
+        if value.endswith("%") or v > 1:
+            v /= 100  # 80% or 80 both mean 0.8
+        names[name].threshold = v
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Run Orbit's behaviour scenarios against Gemini Live.")
+    ap.add_argument("--runs", type=int, default=3, help="times to run each scenario (default 3)")
+    ap.add_argument("--only", help="comma-separated scenario names (default: all)")
+    ap.add_argument("--report", help="write a Markdown report to this file")
+    ap.add_argument("--threshold", action="append", metavar="NAME=RATE",
+                    help="pass mark for a scenario, e.g. arrival_quiet=0.8 or arrival_quiet=80%% (repeatable)")
+    ap.add_argument("--model", help="try another Live model instead of the app's GEMINI_MODEL")
+    ap.add_argument("--url", default=os.environ.get("ORBIT_LIVE_URL", orbit_prompt.LIVE_URL),
+                    help="Live API address (default: Google's; a ws://localhost address for the mock)")
+    ap.add_argument("--quick", action="store_true", help="short waits and no real-time pacing (for the mock)")
+    ap.add_argument("--list", action="store_true", help="list the scenarios and exit")
+    ap.add_argument("-v", "--verbose", action="store_true", help="print each run's words as it goes")
+    args = ap.parse_args(argv)
+
+    scenarios = [Scenario(**{**sc.__dict__}) for sc in SCENARIOS]  # copies: thresholds may change
+    if args.list:
+        for sc in scenarios:
+            print(f"{sc.name:<16} needs {pct(sc.threshold):>4}  {sc.checks}")
+        return 0
+    if args.only:
+        wanted = [w.strip() for w in args.only.split(",") if w.strip()]
+        unknown = [w for w in wanted if w not in {sc.name for sc in scenarios}]
+        if unknown:
+            print(f"Unknown scenario(s): {', '.join(unknown)}. Try --list.", file=sys.stderr)
+            return 2
+        scenarios = [sc for sc in scenarios if sc.name in wanted]
+    parse_thresholds(args.threshold, scenarios)
+    if args.runs < 1:
+        print("--runs must be at least 1", file=sys.stderr)
+        return 2
+
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        if args.url.startswith("ws://"):
+            key = "mock-key"
+        else:
+            print("No GEMINI_API_KEY in the environment. Set it to your Gemini API key and try again.",
+                  file=sys.stderr)
+            return 2
+    try:
+        src = orbit_prompt.load()
+    except orbit_prompt.ExtractionError as e:
+        print(f"Couldn't read Orbit's instructions from the app's source: {e}", file=sys.stderr)
+        return 2
+
+    ctx = Context(src, key, args.url, QUICK if args.quick else Timing(), model=args.model, verbose=args.verbose)
+    print(f"Orbit behaviour bench: model {args.model or src.model}, {args.runs} run(s) per scenario")
+    results = asyncio.run(run_all(ctx, scenarios, args.runs))
+    rows = summary_rows(scenarios, results)
+    print_table(rows)
+    if args.report:
+        Path(args.report).write_text(markdown_report(ctx, scenarios, results, args.runs), encoding="utf-8")
+        print(f"Report written to {args.report}")
+    every = [r for rs in results.values() for r in rs]
+    if every and all(r.error for r in every):
+        print(f"Every run failed before Orbit could be tested. First error: {every[0].error}", file=sys.stderr)
+        return 2
+    return 0 if all(ok for *_, ok in rows) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
