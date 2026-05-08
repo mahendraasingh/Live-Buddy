@@ -56,3 +56,50 @@ neg = np.load(HERE + "/clips/negTest.npz", allow_pickle=True)["clips"]
 parts, marks = [], []
 def bg(sec):
     i = rng.integers(0, len(noise) - int(sec * 16000)); return np.array(noise[i:i + int(sec * 16000)]) * 0.05
+parts.append(bg(3.0)); t = 3.0 * 16000
+for k in range(60):
+    c = (pos if k % 2 == 0 else neg)[rng.integers(0, 1000)].astype(np.float32) / 32768 * 0.6
+    if k % 2 == 0: marks.append((t, t + len(c)))
+    parts += [c + bg(len(c) / 16000), bg(2.0)]; t += len(c) + 32000
+audio = (np.clip(np.concatenate(parts), -1, 1) * 32767).astype(np.int16)
+audio.astype('<i2').tofile(HERE + '/stream.raw')
+
+# Mine. Orbit's microphone gives 50 ms at a time: 5 x 50 ms = 4 steps of 80 ms, so feed it 400 ms
+# pieces in 50 ms bits and time-stamp each step at the 80 ms boundary where it really happens.
+ear = Ear(); mine = []; total = 0
+for i in range(0, len(audio) - 800, 800):
+    before = total // 1280
+    s = ear.accept(audio[i:i + 800]); total += 800
+    if s is not None and total // 1280 > before: mine.append(((total // 1280) * 1280, s))
+
+# openWakeWord's reference streaming code, fed 80 ms at a time
+from openwakeword.model import Model
+ref_model = Model(wakeword_models=[MODEL], inference_framework="onnx",
+                  melspec_model_path=HERE + "/oww/melspectrogram.onnx",
+                  embedding_model_path=HERE + "/oww/embedding_model.onnx")
+key = list(ref_model.models.keys())[0]
+ref = []
+for i in range(0, len(audio) - 1280, 1280):
+    ref.append((i + 1280, ref_model.predict(audio[i:i + 1280])[key]))
+
+m = dict(mine); r = dict(ref)
+common = [k for k in r if k in m and k > 4 * 16000]
+diff = np.abs(np.array([m[k] for k in common]) - np.array([r[k] for k in common]))
+print(f"compared {len(common)} steps: max difference {diff.max():.4f}, mean {diff.mean():.5f}")
+
+# Did each "Orbit" wake it (score >= 0.5 within 0.5 s of the word ending)? And how quickly?
+hits, delays = 0, []
+for a, b in marks:
+    after = [(t, s) for t, s in mine if a <= t <= b + 8000 and s >= 0.5]
+    if after: hits += 1; delays.append((after[0][0] - b) / 16)
+false = sum(1 for t, s in mine if s >= 0.5 and not any(a <= t <= b + 8000 for a, b in marks))
+print(f"woke for {hits}/{len(marks)} names; median delay after the name ends {np.median(delays):.0f} ms; "
+      f"steps scoring >= 0.5 outside a name: {false}")
+
+np.save(HERE + "/stream_mine.npy", np.array(mine))
+kt = HERE + "/stream_kotlin.txt"
+if os.path.exists(kt):
+    k = {int(a): float(b) for a, b in (l.split() for l in open(kt) if l.strip())}
+    both = [t for t in m if t in k]
+    d = np.abs(np.array([m[t] for t in both]) - np.array([k[t] for t in both]))
+    print(f"Kotlin OrbitEar vs this: {len(both)} steps, max difference {d.max():.6f}")
