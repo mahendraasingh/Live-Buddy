@@ -93,3 +93,120 @@ flowchart LR
 **Works with your coding agents**
 - When Antigravity, Cursor, Codex, Claude Code or any script on your computer finishes, gets stuck
   or needs your decision, Orbit looks at you and says so: "Codex is done: all tests pass."
+- Away from your desk? It keeps the news and tells you when it sees you back. A blue glow means an
+  agent is waiting on you.
+- Works with any agent: an MCP server, hooks, a command, or a local web request
+  ([set-up](desk/README.md#coding-agents)). Agents can only send short news and reactions: never
+  photos, sound or your screen.
+
+**Plays your music**
+- "Play some jazz", "something to focus to", "play rain": internet radio and its own soundscapes
+  (rain, ocean, fire, brown noise, ambient…) work with no account at all.
+- Specific songs and your playlists from your own music service (Spotify, YouTube Music, Amazon
+  Music, Apple Music, Deezer, Tidal, Pandora, SoundCloud): sign in to its app on the phone and
+  link it in three taps. "Skip", "who's this?", "stop the music in 30 minutes".
+- Its eyes take on the album's colours, bob and sway to the beat, and half-close for slow songs.
+- The music dips while you talk to it. Swipe across the eyes to skip, thumbs up to like.
+- Need quiet fast? Tap it, hold up a hand, or cover its eyes: everything stops.
+
+**Grows with you**
+- Remembers you (notes on the phone you can see, edit or wipe), and keeps a one-line diary of
+  your conversations, so it can pick up where you left off ("how did the build go?").
+- Has a hobby, does a little homework each day, keeps a journal, and tells you about it.
+- Remembers when you met; celebrates a week, a month, 100 days.
+- Gentle nudges: a stretch after two hours at the desk, bed when it's late.
+
+**Feels like a device, not an app**
+- Appliance mode: starts when the phone turns on, stays pinned on screen, comes back by itself
+  after a problem.
+- Its own sound signature, a spinning comet in the corner while it thinks, eyes that lift with
+  each syllable as it talks, and plain-spoken errors that retry by themselves.
+
+**With a neck, it watches you like a dog would**
+- Keeps your face centred when you're near, keeps a looser eye on you across the room, and glances
+  away now and then. Loses you? It looks the way you went, turns toward movement, and scans the room.
+- "Look to your left", "face me", "look over there and tell me what you see".
+- Gentle, natural moves: a soft start, unhurried drifting, a bow when it falls asleep.
+- Neck firmware updates over Bluetooth from the app, in one tap.
+
+**Looks after itself (and you)**
+- Dozes when nobody's around (burn-in protection), rests when the phone is warm.
+- A live status page with check marks: internet, key, camera, neck, battery, temperature.
+- **Sleep:** double-tap or say "goodnight"; it wakes by itself when it sees you come back.
+  **Privacy mode:** say "privacy mode" and the camera and microphone switch fully off.
+
+## What you need
+
+- An Android phone or tablet, **Android 9 or newer**. An old one is perfect.
+- A **free Gemini API key**: <https://aistudio.google.com/apikey>
+- Optional: a [pan/tilt neck](neck/NECK_SETUP.md) (about $80 in parts), so it can turn to look
+  at you and your screen.
+
+## Install
+
+1. Download the latest `.apk` from this repository's **Releases** page and open it on the phone
+   (allow installing from your browser or files app when asked).
+2. Open **Orbit** and allow the camera and microphone. It wakes up for the first time.
+3. A short welcome setup walks you through a free Gemini key, its name and voice, and
+   appliance mode (every step can be skipped).
+4. Tap the eyes, or say "Hey Orby", and talk.
+
+Tip: run it plugged in, sideways (landscape), at about eye height.
+
+| On the eyes | Does |
+|---|---|
+| **•** Tap | Start or end a conversation |
+| **••** Double-tap | Sleep / wake (camera and microphone fully off while asleep) |
+| **—** Long-press | Settings |
+
+## Make your own
+
+Orbit is meant to be built on, remixed, and given a body of your own:
+
+- **[Build your own Orbit](docs/BUILD_YOUR_OWN.md)**: from phone-only (free) to neck and enclosure.
+- **[Neck protocol](docs/NECK_PROTOCOL.md)**: any Bluetooth LE gadget that understands a few
+  text commands can be Orbit's body.
+- **[Contributing](CONTRIBUTING.md)**: add an expression, an idle habit, a sound, a personality.
+- **Share your look:** Settings → Eyes → **Copy my look** gives a line of text anyone can paste.
+- Show off your build in **Discussions → Show your Orbit**.
+
+## Privacy
+
+Face tracking, the wake word and memory stay on the phone. Your voice goes to Gemini only during
+a conversation. Photos and screen pictures are taken only when you ask (or, if you switch it on,
+one hello photo a day). Full details: [docs/PRIVACY.md](docs/PRIVACY.md).
+
+## Building from source
+
+1. Install **Android Studio** and open this project.
+2. Optional, for testing: put `GEMINI_API_KEY=your_key` in `local.properties`. It's only built
+   into *debug* builds, never release builds. **Never commit `local.properties`.**
+3. Click **Run**.
+4. Run the unit tests with `./gradlew testDebugUnitTest` (or right-click `app/src/test` → **Run Tests**).
+
+Every push to GitHub runs the unit tests, builds the app, runs Android Lint and scans the whole
+history for leaked keys ([the workflow](.github/workflows/android.yml)); that's the **Build and
+test** badge at the top.
+
+Changing what Orbit is told? The [behaviour bench](tools/behavior/README.md) runs its real
+instructions against Gemini several times per scenario and reports pass rates (nightly too, once
+a `GEMINI_API_KEY` secret is added).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for a tour of the code.
+
+## Built with
+
+[Gemini Live API](https://ai.google.dev/gemini-api/docs/live) ·
+[ML Kit face detection](https://developers.google.com/ml-kit/vision/face-detection) ·
+[CameraX](https://developer.android.com/media/camera/camerax) ·
+[Vosk](https://alphacephei.com/vosk/) (Apache 2.0) · [OkHttp](https://square.github.io/okhttp/) ·
+Jetpack Compose · [Open-Meteo](https://open-meteo.com/) · ESP32 / Arduino
+
+## Who made it
+
+Orbit was created by **Mike Warren** ([@dinosaurmike](https://github.com/dinosaurmike)) and is
+open source, so it's also made by everyone who contributes. Thank you!
+
+## License
+
+MIT. See [LICENSE](LICENSE). Build it, change it, sell your neck kits; just keep the license notice.
