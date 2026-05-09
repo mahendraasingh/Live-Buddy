@@ -144,3 +144,128 @@ or say "Orby").
 - [ ] While music plays: the song's name fades in; the eyes take the album's colour; they bob (and sway with the neck)
 - [ ] Quick quiet, each one stops the music: tap Orbit · hold up a hand ✋ · finger to lips 🤫 · cover the camera
 - [ ] Tap Orbit to talk while music plays → the music dips, then comes back when the conversation ends
+- [ ] Swipe across the eyes right-to-left → next song; left-to-right → previous; 👍 → "Noted: you like this one"
+- [ ] A slow song: eyes half-close and smile a little
+- [ ] After a few days: "help me focus for 25 minutes" → it offers what you usually focus to
+
+## Welcome eyes
+- [ ] Welcome setup / Eyes preview: the eyes glance about naturally (short looks, sometimes at you), blink, no metronome swing
+
+## Settings, simpler (5 pages)
+- [ ] Long-press: five pages down the left: Orbit, Eyes, Music, Privacy, Device (no key yet → it opens on Device)
+- [ ] Each page shows a few main things; "Show ▾" groups open the rest
+- [ ] Orbit → Liveliness: all the way left = no little habits; right = they come more often
+- [ ] Eyes → Looks: Holographic / Classic / Neon / Minimal / Retro change the preview at once; Customize has every slider
+- [ ] Privacy → Private / Balanced / Social: the switches under Fine-tune follow; changing one shows "Custom"
+- [ ] Device → Status card is right (key, wake word, music, neck, temperature)
+
+## Radio and soundscapes
+- [ ] "Play some jazz" / "something to focus to" / "lofi": a station starts within a few seconds, its name fades in
+- [ ] "Next" → another station; "pause" / tap Orbit → stops; "resume" → back
+- [ ] "Play rain" / "ocean" / "fire" / "brown noise" / "ambient": plays with the internet off too, fades in gently
+- [ ] Talking to Orbit while they play: they dip, then come back
+- [ ] "Stop the music in 1 minute": it fades out and stops
+- [ ] Music → "Link music accounts" (open by itself until linked): 3 simple steps; tapping a service opens it (or its Play Store page); installed ones show ✓; the button → Android's list → back: "✓ Done"; the heading then shows "Music accounts · ✓ Spotify"
+- [ ] Without any music app: "play Taylor Swift" plays a radio station instead and Orbit says so
+
+## Music and talking
+- [ ] With music playing, start saying "Hey Orby": the music drops right down before you finish; it comes back after the conversation
+- [ ] Say something with "or" in it (not its name): the music dips briefly, back within 3 seconds
+- [ ] "Play some jazz": Orbit says a couple of words or nothing, no "enjoy the music, Mike"
+- [ ] Over a conversation, it uses your name only now and then
+
+## Weather
+- [ ] First time: "What's the weather?" → it asks your town; say it → "saved" → it answers
+- [ ] Ask again another day: no question, just the answer (it remembered)
+- [ ] It says the weather ONCE: how it is now, then the high and low with roughly when ("high of 64 around 3 PM, low of 48 around 6 AM")
+- [ ] As it answers, the eyes glide smoothly to the middle, grow and come close together: the rings spill past the screen edges; a coloured animated icon in the left eye (gold sun, moon, cloud, fog, blue rain, snow, storm with a yellow bolt), the temperature in the right (big white number, under it the high in red and the low in blue, bold arrows)
+- [ ] The zoom stays while it talks and glides back out about 2 seconds after it stops; no blinks while zoomed
+- [ ] Ask the same question again straight away: it doesn't repeat the whole forecast
+- [ ] "What's the weather tomorrow?" / "What about Saturday?" / "This weekend?": it talks only about that day, and the eyes show that day: its icon, the day's name, big red ↑high and blue ↓low (no current temperature)
+- [ ] "What's the week looking like?": a short overall picture; eyes show THIS WEEK with the week's high and low
+- [ ] "Weather in 10 days?": it says the forecast doesn't go that far
+- [ ] °F and °C both fit inside the ring (try a 3-digit temperature if you can, e.g. a hot town)
+- [ ] "Will it rain this afternoon?" / "What about tomorrow?" / "Do I need a coat?" → short, sensible answers
+- [ ] Orbit → Weather → °C / °F: answers switch units
+- [ ] Next morning's first hello mentions the weather in one sentence (switch: "Mention it in the morning")
+- [ ] "I've moved to Denver": it saves the new town
+
+## Calm eyes
+- [ ] Leave it with nobody around: after a few minutes it dozes with closed, arched eyes (not ovals), drifting slowly
+- [ ] Double-tap: asleep, the same arched eyes, breathing, z's
+- [ ] Sit still in front of it: the eyes rest on you calmly, only tiny occasional flicks
+- [ ] Nobody there and nothing moving: an unhurried look somewhere every 6–14 seconds, often back to the middle
+
+## Getting sleepy
+- [ ] Doze after = 1 min, step away: about 40 s before, the lids get heavy, slow blinks, a yawn; then the eyes close slowly into arcs (dozing, no z's)
+- [ ] Closing never looks like the ring draining: the lids flatten to a line, then the arch appears
+- [ ] Then sleep after = 1 min: it falls properly asleep (sigh, floating z's); walk back: it wakes
+- [ ] No chime while it looks around (the firefly is silent now)
+- [ ] Orbit → Sounds and habits → Try a habit: glitch, blink game, dizzy, boing (short and silly; they also happen rarely by themselves)
+
+## Phone care
+- [ ] Device → Status shows the phone temperature and "fine"
+
+## Name and icon
+- [ ] App shows as "Orbit" with the new icon in the app drawer
+
+## Music icon
+- [ ] Play radio, sounds, or a song in a music app: little bars dance in the top-right corner (album colour when there is one), kicking with the beat
+- [ ] Pause: the bars fade away. While Orbit is thinking, the spinner takes the corner; offline, the Wi-Fi icon does
+
+## Neck round 2
+- [ ] Double-tap to sleep: the head bows in about 2 seconds, smoothly (no jerk), then breathes slowly
+- [ ] Let it doze: the head lowers smoothly within a few seconds
+- [ ] Move slowly to one side: the head turns once to face you and settles, no hunting back and forth
+- [ ] Turn away or step out of view briefly: the head waits a few seconds (doesn't wander off), then glances the way you went
+- [ ] "Look to your left" / "look right a bit" / "look up" / "look all the way to the right": it turns that way (left/right as you see it) and holds about 30 s, then comes back to you
+- [ ] "Turn to YOUR left": it turns to your right as you see it
+- [ ] "Look over there and tell me what you see": it turns, then takes a photo of the new view
+- [ ] "Look at me": it comes straight back
+
+## Music you can hear
+- [ ] "Orby, play some jazz": a couple of words from Orbit, the conversation closes by itself, and the music comes up to full volume over about a second
+- [ ] Phone media volume at zero, then "play some music": it plays anyway (volume raised to 40 %)
+- [ ] "Orby" while music plays: it drops right down; ask something; after the conversation it comes back up smoothly
+- [ ] Turn the Wi-Fi off and ask for radio: Orbit says it couldn't get a station, rather than claiming it's playing
+
+## Conversation diary
+- [ ] Have a real chat (a plan, a problem, something you did). After it ends, Privacy → See what Orbit remembers shows a one-line diary entry about it within a few seconds
+- [ ] "Play some jazz" or "what's the weather?" alone: no diary entry (skipped)
+- [ ] Next conversation (or next day): Orbit can pick up the thread ("how did the neck go?") and answers "what were we talking about yesterday?"
+- [ ] "What did we talk about last month?" uses search_diary for older entries
+- [ ] Switch "Remember our conversations" off: no new entries
+
+## Messages for people
+- [ ] "Orby, tell Sarah dinner's ready": it confirms in a few words; Privacy → See what Orbit remembers lists it
+- [ ] With Know who's who on and Sarah's face learned: when Orbit sees her, it greets her and gives the message
+- [ ] Without her face: Sarah says "it's Sarah, any messages for me?" and gets it
+- [ ] Next time you talk to Orbit, it tells you Sarah got your message (and roughly when)
+
+## Neck firmware 2 + Bluetooth updates
+- [ ] Partition Scheme → Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS), upload over USB: Serial Monitor says "firmware 2"
+- [ ] Settings → Neck shows "Neck firmware: version 2"
+- [ ] Raise FIRMWARE_VERSION to 3, Export Compiled Binary, copy to app/src/main/assets/orbit_neck.bin, run the app: "version 3 is ready to install"
+- [ ] Update the neck: progress bar to 100 %, "Updated to version 3", the neck restarts and reconnects showing version 3
+
+## Turn toward voices (test)
+- [ ] Settings → Neck → Turn toward voices → Start: "Real stereo" check result (✓ or ✗)
+- [ ] Talk from your left, middle, right: the dot follows (swap left/right if it's backwards)
+
+## Can it see me / face me
+- [ ] Step out of view and ask "can you see me?": it says no (and when it last saw you); step in: yes
+- [ ] Out of view, "face me" / "look at me": the head turns the way you went, then sweeps; it says when it finds you, or asks you to step in front
+
+## Watching like a dog
+- [ ] Sit near it and move slowly around: the head keeps your face centred with small smooth moves, no jitter, no overshoot
+- [ ] Stay still for a few minutes: now and then (every 1–2 min) it glances away for a couple of seconds, then back to you
+- [ ] Walk across the room: it keeps a looser eye on you and looks about more often
+- [ ] Step out of view: it waits a moment, looks the way you went, glances at movement, then sweeps the room every 25–45 s (Status → "Head: scanning the room for you")
+- [ ] In a conversation, out of view: it sweeps more often (every ~15 s)
+- [ ] Settings → Device → Neck → "How closely it watches you": Closely / Natural / Loosely change how readily it re-centres
+
+## Soft start + hints
+- [ ] Firmware 3 (by USB, or as the first Bluetooth update): Serial Monitor "firmware 3"
+- [ ] Switch the neck's power off and on: no jolt; it starts where it was and drifts to the middle
+- [ ] Restart the app with the neck powered: the first move is slow and soft
+- [ ] After start-up the hints stand big and bold on the left (• talk / •• sleep / — settings), fading after 6 s; other messages still at the bottom
