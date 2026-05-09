@@ -1,0 +1,90 @@
+# Runs on every push and pull request:
+#   build   – unit tests, the debug APK, and Android Lint (fails on any warning; see app/lint.xml)
+#   release – (not for pull requests) the signed release APK, checked against v0.1.0's signature;
+#             attached to the GitHub release when one is published
+#   secrets – scans every file and every past commit for API keys and passwords (gitleaks)
+# The "Build and test" badge in the README comes from this workflow.
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', 'desk/**', 'neck/**.md']
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]   # publishing a release on GitHub attaches the signed APK to it
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      # Accepts the SDK licences. Only platform-tools: the old default "tools" package no longer
+      # exists. The Android platform the app needs is downloaded by the build itself.
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Release helper tests
+        run: python3 -m unittest discover -s tools/release
+
+      # No API key is needed: debug builds read GEMINI_API_KEY from local.properties only if it exists.
+      - name: Unit tests and debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug --stacktrace
+
+      # Fails on any error or warning (a few checks are switched off on purpose: app/lint.xml)
+      - name: Android Lint
+        run: ./gradlew lintDebug
+
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: |
+            app/build/reports/tests/
+            app/build/reports/lint-results-debug.html
+          retention-days: 14
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbit-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+
+  # The release APK, signed with Orbit's release key so it installs over the previous version (and
+  # keeps Orbit's memories and settings). The key comes from the repository's encrypted secrets and
+  # is deleted at the end. Pull requests never see secrets, so this doesn't run for them.
+  release:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write   # to attach the APK to a GitHub release
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
