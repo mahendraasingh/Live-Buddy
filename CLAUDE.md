@@ -80,3 +80,90 @@ TEST_CHECKLIST.md                           everything built but not yet tested 
   upcoming); the weather **zoom view** (both eyes grow and centre: an animated colour icon in one,
   the temperature with the red high and blue low in the other); corner icons for offline, thinking
   and music playing; tap hints stacked large on the left, fading after 6 s.
+
+### Conversation
+* Gemini Live over OkHttp WebSocket; key in the `x-goog-api-key` header. Audio replies, voices and
+  personality presets from settings, captions from `outputAudioTranscription`.
+* Interrupting uses speakerphone call mode so echo cancelling works. Context-window compression and
+  session resumption; reconnects on `goAway`; transient errors retry automatically.
+* Ends after a quiet spell (default 30 s). After starting music it closes itself so the music
+  comes back to full volume (the music would otherwise keep the conversation open, ducked).
+* Function tools (most answered in `GeminiLive.answerTools`): expressions, memory
+  (`remember`, `forget`, `set_user_name`), `search_diary`, reminders/timers, focus sessions,
+  moments, hobby, birthday, `look` (one photo, only when asked), screen looks, `find_screen` /
+  `aim_screen`, `turn_head`, `check_view` (can it see you, from face tracking), messages
+  (`leave_message`, `get_messages`), weather (`get_weather`, `set_location`), music
+  (`play_music`, `play_radio`, `play_sounds`, `music`, `now_playing`, `music_sleep_timer`),
+  volume, sleep, privacy mode, end conversation. Slow tools (weather, music) answer on their own
+  thread.
+* Memory stays on the phone: notes (80), moments (120), a conversation **diary** (one line per
+  meaningful conversation, written by a single text request when it ends; newest 20 in the
+  instructions, older ones via `search_diary`), messages for people, music history, learned
+  faces. Cloud backup is disabled (`allowBackup="false"`).
+
+### Neck (optional)
+* `Neck.step(dt)` runs about 30×/s. Pose in degrees from straight ahead (+ pan = the way the eyes
+  move right on screen, + tilt = down), sent as `M <pan> <tilt>` over BLE when it changes.
+* **Watching, like a dog:** with a face in view it keeps the face centred (hysteresis dead zone
+  `watchZone`; each new sighting corrects 80 % toward the head pose 150 ms earlier plus the face
+  offset, to allow for camera delay). Near (face size > 7 % of the picture) it watches closely and
+  glances away every 45–120 s; far away it watches loosely and looks about more.
+* **Lost you:** waits 2.5 s, looks the way you went, glances at movement, then scans the room
+  (11 s eased sweep) every 25–45 s (more often in a conversation, every ~2 min after 5 min away),
+  doing its own thing in between. Its own moves are speed- and acceleration-limited (30°/s,
+  90°/s²) so they drift rather than snap. "Face me" starts a search.
+* Moods and expressions add gestures (nod, shake, perk up, droop, music bob and sway). Sleep bows
+  the head; privacy mode turns it away and down.
+* `NeckLink`: BLE central with service `4f726269-742d-4e65-636b-000000000001`; characteristics
+  `…0002` commands (write without response), `…0003` firmware version (read), `…0004` updates.
+  Requests MTU 517; one write in flight, newest move wins; reconnects by itself.
+
+### Neck firmware (`neck/orbit_neck/orbit_neck.ino`)
+* Arduino, esp32 core 2.x and 3.x. LEDC 50 Hz on GPIO 18 (pan, 270° servo) and 19 (tilt, 180°),
+  500–2500 µs, hard limits, eased moves (max 220°/s), pan relaxes when still.
+* Soft start: remembers where it last stood still (Preferences) and starts there; moves gently for
+  5 s after power-on and after each phone connection.
+* **Bluetooth updates:** the app carries the firmware in `assets/`, reads the version tag
+  (`ORBIT_NECK_VERSION=<n>`) from the file and the neck, and offers a one-tap update (begin/data/end
+  packets, `Update` library, restart). Partition scheme must be **Minimal SPIFFS (1.9MB APP with
+  OTA)**. To release new firmware: raise `FIRMWARE_VERSION`, Sketch → Export Compiled Binary, copy
+  `orbit_neck.ino.bin` into `app/src/main/assets/`.
+* Serial commands at 115200: `M p t`, `C`, `X`, `?`.
+
+### Privacy and power
+* Face tracking, face fingerprints, gestures, beat detection and the wake word run on the phone.
+  Audio goes to Gemini only during a conversation; photos only when asked (or the opt-in daily
+  "notice things").
+* Four modes: attentive, dozing (dim, drifting, burn-in protection), sleep (mic off, wakes when it
+  sees you), privacy sleep (camera and mic fully off, wakes on double-tap).
+* Heat watchdog dims and rests the phone when warm and sleeps when hot. Appliance mode: start on
+  boot, pin on screen, come back after a crash. Settings → Device shows live status checks.
+
+## Building
+
+* Android Studio, Kotlin, Jetpack Compose, Gradle Kotlin DSL with a version catalog.
+  compileSdk/targetSdk 37, minSdk 28.
+* Key dependencies: CameraX, ML Kit face detection, OkHttp, Vosk + JNA (AARs), MediaPipe
+  tasks-vision. R8 keep rules in `app/src/main/keepRules/rules.keep`.
+* Put `GEMINI_API_KEY=<your key>` in `local.properties` for debug builds, or paste a key in the app.
+
+## Design decisions
+
+* Phone ↔ neck over **BLE**, not USB. The AI chooses from predefined gestures and tools, never raw
+  motor commands.
+* Local cues (you start or stop talking) drive listening/thinking looks immediately, without
+  waiting for the AI.
+* Face tracking stays on the device; photos go to the AI only when the person asks.
+* Wake word: Vosk (any phrase, no training) rather than Porcupine or openWakeWord.
+* The character is generic and friendly by default, remembers the person across days, and may
+  start a conversation (greetings, reminders, messages) but can be told not to.
+
+## Roadmap
+
+* Turn toward a voice (the stereo test exists; wire it to the wake word if the phone supports it).
+* Orbit-to-Orbit calls (WebRTC; "avatar mode" where one Orbit's eyes and neck mirror the other
+  person, or video).
+* Single-cord power for the neck base (USB-C PD or a laptop adapter → buck converters), enclosure
+  and phone cradle.
+* Physical volume knob and mute button on the neck's ESP32.
+* Publishing: final applicationId, signing, a release APK and a GitHub Release.
