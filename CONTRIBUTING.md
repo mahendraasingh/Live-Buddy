@@ -50,3 +50,77 @@ All app code is in `app/src/main/java/com/example/companion2/`:
 | `Welcome.kt` | The first-time setup (every step skippable) |
 | `BootStart.kt` | Appliance mode: opens Orbit when the phone turns on |
 | `VoiceSamples.kt` | The voices, and hearing each one before choosing (Gemini text-to-speech, saved on the phone) |
+
+Outside the app: `desk/` (Orbit Desk for computers), `neck/` (ESP32 firmware, wiring,
+enclosure), `docs/`.
+
+## Recipes
+
+### Add an expression Gemini can use
+
+1. In `Expressions.kt`, add an entry to `MOVES`. It gets `progress` (0 → 1 over the move) and a
+   `Pose` to adjust: `grow`, `squint`, `glow`, `look`, `tilt`, `smile`, `wink`, `sideBoost`,
+   `shakeX/Y`, `spark`, and `neckPan/neckTilt` for the neck.
+   ```kotlin
+   "proud" to { p, pose ->
+       pose.grow = 1.1f
+       pose.smile = 0.5f * swell(p)
+       pose.neckTilt -= 6f * swell(p)   // chin up
+   },
+   ```
+2. Add its name to `EXPRESSIONS` in `Settings.kt`, so Gemini can pick it.
+3. Try it from the buttons in Device → Neck, or ask Orbit to "look proud".
+
+### Add an idle habit
+
+Add the move to `MOVES` as above, then an `IdleMove` to `IDLE_MOVES`: how long it lasts, how
+often it's picked (`weight`), whether it needs someone there (`withPerson`), and any sounds at
+points through it. Keep habits short and subtle; rare and delightful beats frequent and busy.
+
+### Add a sound
+
+Add a name to the `Sound` enum and a recipe in `Sounds.make()`: `tone()` for glides and bells,
+`noise()` for breaths and whooshes. Keep it soft (amplitudes around 0.05–0.3), and add a
+preview button in `SoundLifeSettings`.
+
+### Add a personality
+
+Add an entry to `PERSONALITIES` in `Settings.kt`. Keep it short, and keep replies short: it's a
+desk friend, not an essay machine.
+
+### Give Orbit a different body
+
+Anything that speaks the [neck protocol](docs/NECK_PROTOCOL.md) over Bluetooth LE works: other
+servos, a different pan/tilt, an animatronic, lights. The ESP32 sketch in `neck/orbit_neck/` is
+the reference.
+
+### Make another Orbit Desk
+
+The protocol is in [desk/README.md](desk/README.md): a few HTTP endpoints and a UDP reply.
+A tray app, a Mac menu-bar app, or a Linux daemon are all welcome.
+
+## Releasing a new version (maintainers)
+
+1. Make sure `CHANGELOG.md` has a `## … (unreleased)` section describing the changes.
+2. On GitHub: **Actions → Release → Run workflow**, type the new version (e.g. `0.1.2`), **Run**.
+3. It raises `versionCode`/`versionName`, dates the changelog section, builds the APK signed with
+   the Orbit key (checking it's the same key as v0.1.0), then commits, tags and publishes the
+   release with the APK attached. If anything fails, nothing is committed.
+
+## Pull requests
+
+- One idea per pull request, with a short note on what it does and how you tested it (which phone).
+- Run the unit tests first: `./gradlew testDebugUnitTest`. GitHub runs them on every pull request
+  too. Added an expression or idle habit? `ExpressionsTest` checks it automatically (it exists, its
+  numbers stay in range, the eyes stay on screen); new logic that doesn't need the phone should
+  come with a test of its own in `app/src/test/`.
+- Screenshots or a short video for anything visual or animated.
+- New settings: a sensible default, help text in plain words, and an entry in `docs/PRIVACY.md`
+  if it changes what leaves the phone.
+- By contributing you agree your work is released under the project's MIT license.
+
+## Sharing your build
+
+Post photos, eye looks (Settings → Eyes → **Copy my look**), enclosure files and neck variants
+in **Discussions → Show your Orbit**. Open-source enclosure designs (STL/STEP) are very welcome
+in their own repos; link them and we'll list them in [docs/BUILD_YOUR_OWN.md](docs/BUILD_YOUR_OWN.md).
