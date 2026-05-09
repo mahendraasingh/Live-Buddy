@@ -47,3 +47,46 @@ or say "Orby").
 - [ ] Leave it until it dozes: it yawns (eyes squeeze, little yawn sound)
 - [ ] Clap once loudly while it's idle: it jumps (and wakes if dozing)
 - [ ] Nobody in view, wave a hand at the side of the camera: the eyes glance toward it
+- [ ] While it watches you, the eyes make tiny flicks (subtle)
+- [ ] Come back after 10+ min: glance away, double-take, then happy eyes
+- [ ] "Set a 3 minute timer": a thin ring appears around the right eye and drains;
+      when done, the rings pulse and a rising chime plays
+- [ ] Weather in the eyes: enter your town → Show now → Back: tint + rain/snow/etc.
+- [ ] Replay its first wake-up: eyes flutter open, look around, then it introduces itself
+- [ ] (Later) Gentle nudges: after 2 h at the desk it suggests a stretch; after 11 pm, bed
+
+## Alive, round 2
+- [ ] Sound & life → "Try one" buttons: each plays on the eyes (slow blink, content, wonder,
+      ponder, sneeze, hiccup, stretch, firefly, roll eyes, peek, shiver)
+- [ ] Firefly: a little glowing dot drifts around; the eyes follow it
+- [ ] Leave it idle with you there for a few minutes: little moves happen by themselves
+- [ ] Talk near it (not to it): the eyes perk up and tilt a little
+- [ ] Ask "show me you're content" / "ponder that": it uses the new expressions
+
+## Sleep
+- [ ] Double-tap to sleep while sitting there: it stays asleep. Leave for 30 s, come back: it wakes
+- [ ] Say "privacy mode": camera and mic off ("camera and microphone off" hint); coming back does
+      NOT wake it; double-tap does
+- [ ] Sound & life previews: every sound is soft; no "slap" (especially Startle, Sneeze, Hiccup)
+
+## Looking at your screen
+- [ ] (Neck needed) Say "Orby, find my screen" (or Neck tab → Find my screen): it looks around for
+      ~30 s, turns to the screen, asks if that's right; "a bit left" / "up" / "perfect" work
+- [ ] (Optional) "Or aim by hand" still works
+- [ ] Ask "what do you think of what's on my screen?" → the head turns to the screen, then back;
+      it describes what's there
+- [ ] Without a neck: it says it can't turn to the screen yet
+
+## Orbit Desk (optional)
+- [ ] On the PC: run_orbit_desk.bat → shows name, address, pairing code
+- [ ] Device → Looking at your computer screen → Find my computer → pick it → code → Test → "✓ Connected to …"
+- [ ] Device → Looking at your computer screen → "Orbit Desk on my computer" on → ask about your screen → eyes
+      glance toward the computer, it describes the screen; the PC window lists the look
+- [ ] Type p + Enter on the PC, ask again → it says sharing is paused
+- [ ] Eyes tab → Copy my look → change something → Paste a look → it goes back
+
+## Phone care
+- [ ] Tracking & night tab shows the phone temperature and "fine"
+
+## Name and icon
+- [ ] App shows as "Orbit" with the new icon in the app drawer
